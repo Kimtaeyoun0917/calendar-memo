@@ -269,6 +269,12 @@ class EventDialog(QDialog):
         self.attachment_list.setIconSize(QSize(48, 48))
         self.attachment_list.setAcceptDrops(True)
         self.attachment_list.viewport().setAcceptDrops(True)
+        # 목록 자체의 내부 드래그/재배열이 파일 드롭을 가로채지 않게 한다.
+        from PyQt6.QtWidgets import QAbstractItemView
+        self.attachment_list.setDragEnabled(False)
+        self.attachment_list.setDragDropMode(
+            QAbstractItemView.DragDropMode.DropOnly)
+        self._attachment_drag_active = False
         self.attachment_list.installEventFilter(self)
         self.attachment_list.viewport().installEventFilter(self)
         self.attachment_list.itemDoubleClicked.connect(self._open_selected)
@@ -798,39 +804,108 @@ class EventDialog(QDialog):
 
     # -- 드래그&드롭 / 붙여넣기 -------------------------------------------------
 
-    def dragEnterEvent(self, event):  # noqa: N802
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
-
-    def dropEvent(self, event):  # noqa: N802
-        self._handle_drop(event)
-
-    def _handle_drop(self, event) -> bool:
-        urls = event.mimeData().urls() if event.mimeData() else []
-        added = False
-        for url in urls:
+    def _local_drop_paths(self, event):
+        """드롭 데이터에서 로컬 파일/폴더 경로를 나눈다(확장자 제한 없음)."""
+        mime = event.mimeData() if hasattr(event, "mimeData") else None
+        files, folders = [], []
+        if mime is None or not mime.hasUrls():
+            return files, folders
+        for url in mime.urls():
             if not url.isLocalFile():
                 continue
             path = Path(url.toLocalFile())
-            if path.is_file():
-                self._append_pending_item(PendingAttachment(
-                    path, path.name,
-                    path.suffix.lower() in IMAGE_EXTENSIONS))
-                added = True
-        if added:
-            event.acceptProposedAction()
-        return added
+            if path.is_dir():
+                folders.append(path)
+            elif path.is_file():
+                files.append(path)
+        return files, folders
+
+    def _set_attachment_highlight(self, active: bool) -> None:
+        self._attachment_drag_active = active
+        if active:
+            self.attachment_list.setStyleSheet(
+                "QListWidget { border: 2px dashed #2563eb; "
+                "background: rgba(37, 99, 235, 0.08); }")
+        else:
+            self.attachment_list.setStyleSheet("")
+
+    def _accept_file_drag(self, event) -> bool:
+        files, folders = self._local_drop_paths(event)
+        if not files and not folders:
+            return False
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        self._set_attachment_highlight(True)
+        return True
+
+    def dragEnterEvent(self, event):  # noqa: N802
+        if not self._accept_file_drag(event):
+            event.ignore()
+
+    def dragMoveEvent(self, event):  # noqa: N802
+        # DragMove를 받아들이지 않으면 목록 위에서 금지 커서가 되고
+        # Drop 이벤트 자체가 오지 않는다.
+        if not self._accept_file_drag(event):
+            event.ignore()
+
+    def dragLeaveEvent(self, event):  # noqa: N802
+        self._set_attachment_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):  # noqa: N802
+        self._set_attachment_highlight(False)
+        self._handle_drop(event)
+
+    def _handle_drop(self, event) -> bool:
+        self._set_attachment_highlight(False)
+        files, folders = self._local_drop_paths(event)
+        for path in files:
+            self._append_pending_item(PendingAttachment(
+                path, path.name,
+                path.suffix.lower() in IMAGE_EXTENSIONS))
+        if folders:
+            names = ", ".join(path.name for path in folders[:3])
+            if len(folders) > 3:
+                names += f" 외 {len(folders) - 3}개"
+            box = QMessageBox(
+                QMessageBox.Icon.Information, "폴더는 첨부할 수 없음",
+                f"폴더는 첨부되지 않았습니다: {names}\n"
+                "폴더 안의 파일을 직접 끌어다 놓아 주세요.",
+                QMessageBox.StandardButton.Ok, self)
+            box.setModal(False)
+            box.show()
+            self._folder_drop_notice = box
+        if files or folders:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        return bool(files)
 
     def eventFilter(self, watched, event):  # noqa: N802
         from PyQt6.QtCore import QEvent
-        if event.type() == QEvent.Type.DragEnter:
-            if event.mimeData().hasUrls():
-                event.acceptProposedAction()
+        # 첨부 목록/뷰포트와 메모 영역 모두 같은 방식으로 받는다.
+        # 특히 DragMove를 여기서 받아야 QListWidget/QTextEdit 기본
+        # 처리가 드롭을 거부하거나 메모에 경로를 삽입하지 않는다.
+        if event.type() in (QEvent.Type.DragEnter,
+                            QEvent.Type.DragMove):
+            if self._accept_file_drag(event):
+                return True
+            if watched in (self.attachment_list,
+                           self.attachment_list.viewport()):
+                event.ignore()
+                return True
+            # 텍스트 드래그는 메모/제목 기본 동작을 그대로 둔다.
+        if event.type() == QEvent.Type.DragLeave:
+            if self._attachment_drag_active:
+                self._set_attachment_highlight(False)
                 return True
         if event.type() == QEvent.Type.Drop:
-            if self._handle_drop(event):
+            files, folders = self._local_drop_paths(event)
+            if files or folders:
+                self._handle_drop(event)
+                return True
+            if watched in (self.attachment_list,
+                           self.attachment_list.viewport()):
+                event.ignore()
                 return True
         if event.type() == QEvent.Type.KeyPress and event.matches(
                 QKeySequence.StandardKey.Paste):

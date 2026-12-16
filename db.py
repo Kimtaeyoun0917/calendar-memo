@@ -143,7 +143,7 @@ def due_occurrence(
       (예: 오늘 15시에 만든 '매일 09시' 알람이 만들자마자 울리는 것 방지)
     - 이미 울린 occurrence 는 다시 울리지 않는다(중복 방지).
     """
-    if not alarm.enabled:
+    if not alarm.enabled or alarm.alarm_time is None:
         return None
 
     by_date = {f.occurrence_date: f for f in fires if f.alarm_id == alarm.id}
@@ -218,7 +218,20 @@ def _rule_matches(rule: dict, start: date, day: date) -> bool:
 
 
 def rule_occurs_on(rule: dict, start: date, day: date) -> bool:
-    """복잡한 반복 규칙으로 day에 발생하는가 (종료 조건 포함)."""
+    """복잡한 반복 규칙으로 day에 발생하는가 (종료 조건 포함).
+
+    손상된 규칙(잘못된 타입·날짜 등)은 예외 대신 발생하지 않는 것으로
+    본다. 한 건의 깨진 데이터가 15초마다 도는 알람 검사를 죽이면 안 된다.
+    """
+    if not isinstance(rule, dict) or not isinstance(start, date):
+        return False
+    try:
+        return _rule_occurs_on(rule, start, day)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _rule_occurs_on(rule: dict, start: date, day: date) -> bool:
     if day < start:
         return False
     end_type = rule.get("end_type", "never")
@@ -247,7 +260,7 @@ def rule_occurs_on(rule: dict, start: date, day: date) -> bool:
 
 def occurs_on(event: Event, day: date) -> bool:
     """이 일정이 해당 날짜에 발생하는가 (반복 포함)."""
-    if day < event.date:
+    if not isinstance(event.date, date) or day < event.date:
         return False
     if event.repeat_rule:
         return rule_occurs_on(event.repeat_rule, event.date, day)
@@ -337,7 +350,12 @@ def _fmt_date(d: Optional[date]) -> Optional[str]:
 
 
 def _parse_date(s: Optional[str]) -> Optional[date]:
-    return date.fromisoformat(s) if s else None
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(str(s))
+    except (TypeError, ValueError):
+        return None
 
 
 def _fmt_time(t: Optional[time]) -> Optional[str]:
@@ -347,8 +365,11 @@ def _fmt_time(t: Optional[time]) -> Optional[str]:
 def _parse_time(s: Optional[str]) -> Optional[time]:
     if not s:
         return None
-    hh, mm = s.split(":")
-    return time(int(hh), int(mm))
+    try:
+        hh, mm = str(s).split(":")[:2]
+        return time(int(hh), int(mm))
+    except (TypeError, ValueError):
+        return None
 
 
 def _fmt_dt(dt: Optional[datetime]) -> Optional[str]:
@@ -356,7 +377,21 @@ def _fmt_dt(dt: Optional[datetime]) -> Optional[str]:
 
 
 def _parse_dt(s: Optional[str]) -> Optional[datetime]:
-    return datetime.fromisoformat(s) if s else None
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s))
+    except (TypeError, ValueError):
+        return None
+
+
+def _connect_db(db_path: Path) -> sqlite3.Connection:
+    """동기화 폴더 잠금 같은 일시적 충돌을 잠시 기다리는 연결."""
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 class Store:
@@ -367,9 +402,7 @@ class Store:
         self.attachments_dir = self.data_dir / "attachments"
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "calendar.db"
-        self.conn = sqlite3.connect(str(self.db_path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn = _connect_db(self.db_path)
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.conn.commit()
@@ -405,9 +438,7 @@ class Store:
         """DB 파일을 교체한 뒤(백업 복원) 다시 연결한다."""
         self.close()
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn = _connect_db(self.db_path)
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.conn.commit()
@@ -498,7 +529,7 @@ class Store:
         rows = self.conn.execute(
             "SELECT * FROM events WHERE deleted_at IS NOT NULL"
             " ORDER BY deleted_at DESC, id DESC").fetchall()
-        return [self._row_to_event(r) for r in rows]
+        return [ev for r in rows if (ev := self._row_to_event(r)) is not None]
 
     def search_events(self, query: str,
                       include_trash: bool = False) -> list[Event]:
@@ -516,7 +547,7 @@ class Store:
             sql += " AND deleted_at IS NULL"
         sql += " ORDER BY date DESC, id DESC"
         rows = self.conn.execute(sql, (like, like, like, like)).fetchall()
-        return [self._row_to_event(r) for r in rows]
+        return [ev for r in rows if (ev := self._row_to_event(r)) is not None]
 
     def list_all_events(self, include_trash: bool = False) -> list[Event]:
         """모든 일정 원본 (반복 확장 없이, ICS 내보내기용)."""
@@ -525,7 +556,7 @@ class Store:
             sql += " WHERE deleted_at IS NULL"
         sql += " ORDER BY date, id"
         rows = self.conn.execute(sql).fetchall()
-        return [self._row_to_event(r) for r in rows]
+        return [ev for r in rows if (ev := self._row_to_event(r)) is not None]
 
     def get_event(self, event_id: int) -> Optional[Event]:
         row = self.conn.execute(
@@ -541,7 +572,7 @@ class Store:
             "      OR (repeat_type != 'none' OR repeat_rule IS NOT NULL)"
             "         AND (repeat_until IS NULL OR repeat_until >= ?))",
             (_fmt_date(last), _fmt_date(first), _fmt_date(first))).fetchall()
-        return [self._row_to_event(r) for r in rows]
+        return [ev for r in rows if (ev := self._row_to_event(r)) is not None]
 
     @staticmethod
     def _sort_key(ev: Event):
@@ -589,18 +620,23 @@ class Store:
         return result
 
     @staticmethod
-    def _row_to_event(row: sqlite3.Row) -> Event:
+    def _row_to_event(row: sqlite3.Row) -> Optional[Event]:
         keys = row.keys()
         rule = None
         if "repeat_rule" in keys and row["repeat_rule"]:
             try:
-                rule = json.loads(row["repeat_rule"])
+                parsed_rule = json.loads(row["repeat_rule"])
+                rule = parsed_rule if isinstance(parsed_rule, dict) else None
             except (ValueError, TypeError):
                 rule = None
+        event_date = _parse_date(row["date"])
+        if event_date is None:
+            # 날짜가 깨진 행 하나가 달력/알람 전체를 죽이지 않게 건너뛴다.
+            return None
         return Event(
             id=row["id"],
-            title=row["title"],
-            date=_parse_date(row["date"]),
+            title=row["title"] or "(제목 없음)",
+            date=event_date,
             start_time=_parse_time(row["start_time"]),
             end_time=_parse_time(row["end_time"]),
             all_day=bool(row["all_day"]),
@@ -727,7 +763,7 @@ class Store:
         rows = self.conn.execute(
             "SELECT * FROM alarms WHERE event_id=? ORDER BY id",
             (event_id,)).fetchall()
-        return [self._row_to_alarm(r) for r in rows]
+        return [al for r in rows if (al := self._row_to_alarm(r)) is not None]
 
     def get_alarm(self, event_id: int) -> Optional[Alarm]:
         row = self.conn.execute(
@@ -745,14 +781,17 @@ class Store:
             " ON events.id = alarms.event_id"
             " WHERE alarms.enabled=1 AND events.deleted_at IS NULL"
         ).fetchall()
-        return [self._row_to_alarm(r) for r in rows]
+        return [al for r in rows if (al := self._row_to_alarm(r)) is not None]
 
     @staticmethod
-    def _row_to_alarm(row: sqlite3.Row) -> Alarm:
+    def _row_to_alarm(row: sqlite3.Row) -> Optional[Alarm]:
+        alarm_time = _parse_time(row["alarm_time"])
+        if alarm_time is None:
+            return None
         return Alarm(
             id=row["id"],
             event_id=row["event_id"],
-            alarm_time=_parse_time(row["alarm_time"]),
+            alarm_time=alarm_time,
             repeat_type=row["repeat_type"],
             start_date=_parse_date(row["start_date"]),
             end_date=_parse_date(row["end_date"]),
@@ -768,16 +807,19 @@ class Store:
         rows = self.conn.execute(
             "SELECT * FROM alarm_fires WHERE alarm_id=?",
             (alarm_id,)).fetchall()
-        return [
-            AlarmFire(
+        fires = []
+        for r in rows:
+            occurrence = _parse_date(r["occurrence_date"])
+            if occurrence is None:
+                continue
+            fires.append(AlarmFire(
                 alarm_id=r["alarm_id"],
-                occurrence_date=_parse_date(r["occurrence_date"]),
+                occurrence_date=occurrence,
                 fired_at=_parse_dt(r["fired_at"]),
                 snooze_until=_parse_dt(r["snooze_until"]),
                 acknowledged=bool(r["acknowledged"]),
-            )
-            for r in rows
-        ]
+            ))
+        return fires
 
     def record_fire(self, alarm_id: int, occurrence: date,
                     now: datetime) -> None:
@@ -854,11 +896,14 @@ class Store:
         now = now or datetime.now()
         result = []
         for alarm in self.list_alarms():
-            if alarm.offset_minutes is not None:
-                occurrence = self._offset_due(alarm, now)
-            else:
-                occurrence = due_occurrence(
-                    alarm, now, self.list_fires(alarm.id))
+            try:
+                if alarm.offset_minutes is not None:
+                    occurrence = self._offset_due(alarm, now)
+                else:
+                    occurrence = due_occurrence(
+                        alarm, now, self.list_fires(alarm.id))
+            except (TypeError, ValueError, OverflowError):
+                continue
             if occurrence is not None:
                 result.append((alarm, occurrence))
         return result

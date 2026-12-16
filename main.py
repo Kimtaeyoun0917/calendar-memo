@@ -8,9 +8,10 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
-from datetime import date, time
+from datetime import date, datetime, time
 from pathlib import Path
 
 from PyQt6.QtCore import (
@@ -65,6 +66,12 @@ from backup import (
     restore_backup,
 )
 from calendar_widget import CalendarWidget
+from crashlog import (
+    configure_crash_logging,
+    crash_log_path,
+    log_exception,
+    run_guarded,
+)
 from db import Alarm, Event, Store, default_data_dir, \
     event_from_dict, \
     event_to_dict, is_repeating, next_occurrence
@@ -106,6 +113,25 @@ CITY_ALIASES = {
 }
 DEFAULT_CITY = "대전"
 DEFAULT_LAT_LON = (36.35, 127.38)
+
+
+class SafeApplication(QApplication):
+    """Qt 이벤트/슬롯 예외가 프로세스를 abort시키지 않게 막는다.
+
+    PyQt6에서는 타이머나 시그널 슬롯에서 Python 예외가 C++ 경계를
+    넘어가면 앱이 종료될 수 있다. 여기서 잡아 crash.log에 남기고
+    이벤트 처리는 계속한다. 주기 작업 자체도 별도로 감싸므로,
+    이건 마지막 안전망이다.
+    """
+
+    def notify(self, receiver, event):  # noqa: N802 (Qt 이름)
+        try:
+            return super().notify(receiver, event)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
+            log_exception("Qt 이벤트/슬롯 처리")
+            return True
 
 
 def make_app_icon() -> QIcon:
@@ -290,9 +316,13 @@ class MainWindow(QMainWindow):
     def __init__(self, store: Store):
         super().__init__()
         self.store = store
+        configure_crash_logging(store.data_dir)
         self._force_quit = False
         self.settings = QSettings("CalendarMemo", "CalendarMemo")
         self.weather_by_date: dict[date, dict] = {}
+        self._weather_update_in_progress = False
+        self._weather_update_pending = False
+        self._last_seen_date = date.today()
 
         # 공휴일 캐시를 먼저 적용한 뒤 달력을 만든다.
         self.holiday_cache_file = holiday_cache_path(store.data_dir)
@@ -455,6 +485,11 @@ class MainWindow(QMainWindow):
         self.weather_timer.timeout.connect(self._refresh_weather)
         self.weather_timer.start(3 * 60 * 60 * 1000)
         QTimer.singleShot(1500, self._refresh_weather)
+
+        # 자정/절전 복귀 후 날짜가 바뀌면 오늘 표시와 목록을 갱신한다.
+        self.date_watch_timer = QTimer(self)
+        self.date_watch_timer.timeout.connect(self._check_date_changed)
+        self.date_watch_timer.start(30 * 1000)
 
         self._apply_font(self.font_pt)
         self._update_title()
@@ -746,7 +781,9 @@ class MainWindow(QMainWindow):
         if sizes_before and sum(sizes_before) > 0:
             # 폰트·테마 변경으로 달력/일정 비율이 초기화되지 않게 유지
             QTimer.singleShot(
-                0, lambda: self.splitter.setSizes(sizes_before))
+                0, lambda: run_guarded(
+                    "스플리터 크기 복원",
+                    lambda: self.splitter.setSizes(sizes_before)))
 
     # -- 달력/일정 영역 높이 조절·접기 ------------------------------------------
 
@@ -834,7 +871,9 @@ class MainWindow(QMainWindow):
         if initial:
             self._splitter_initial_sizes = None
             QTimer.singleShot(
-                0, lambda: self.splitter.setSizes(initial))
+                0, lambda: run_guarded(
+                    "스플리터 초기 크기",
+                    lambda: self.splitter.setSizes(initial)))
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
@@ -844,6 +883,26 @@ class MainWindow(QMainWindow):
             self._relayout_cards()
 
     # -- 날짜 선택 / 일정 카드 --------------------------------------------------
+
+    def _check_date_changed(self) -> None:
+        """자정을 넘기거나 절전에서 깨어난 뒤 오늘 기준을 갱신한다."""
+        def _check():
+            today = date.today()
+            previous = self._last_seen_date
+            if today == previous:
+                return
+            self._last_seen_date = today
+            # 어제(이전 오늘)를 보고 있었다면 새 오늘로 따라간다.
+            # 다른 날짜를 일부러 보고 있으면 선택을 빼앗지 않는다.
+            if self.calendar.selected == previous:
+                self.calendar.select(today, emit=False)
+            self.refresh()
+            self._on_date_selected(self.calendar.selected)
+            run_guarded("날짜 변경 후 공휴일 확인",
+                        self._maybe_update_holidays)
+            run_guarded("날짜 변경 후 날씨 갱신", self._refresh_weather)
+
+        run_guarded("날짜 변경 확인", _check)
 
     def _on_date_selected(self, day: date) -> None:
         self._update_title()
@@ -856,12 +915,17 @@ class MainWindow(QMainWindow):
         if holiday:
             subtitle += f" · {holiday}"
         weather = self.weather_by_date.get(day)
-        if weather and self.settings.value("opt_weather", True, type=bool):
+        if isinstance(weather, dict) and self.settings.value(
+                "opt_weather", True, type=bool):
             subtitle += (f" · {weather.get('icon', '')} "
                          f"{weather.get('label', '')}")
-            if weather.get("tmax") is not None:
-                subtitle += (f" {round(weather['tmax'])}°/"
-                             f"{round(weather['tmin'])}°")
+            try:
+                if weather.get("tmax") is not None and \
+                        weather.get("tmin") is not None:
+                    subtitle += (f" {round(float(weather['tmax']))}°/"
+                                 f"{round(float(weather['tmin']))}°")
+            except (TypeError, ValueError):
+                pass
         self.day_subtitle.setText(subtitle)
 
         self._day_events = events
@@ -1026,7 +1090,7 @@ class MainWindow(QMainWindow):
             self._apply_dialog(dialog)
 
     def _add_event_at_hour(self, day: date, start: time) -> None:
-        from datetime import datetime, timedelta
+        from datetime import timedelta
         end = (datetime.combine(day, start)
                + timedelta(hours=1)).time()
         self._add_event(day, prefill={"start_time": start,
@@ -1637,60 +1701,136 @@ class MainWindow(QMainWindow):
 
     # -- 날씨 -------------------------------------------------------------------
 
+    @staticmethod
+    def _valid_lat_lon(lat, lon):
+        try:
+            lat_f, lon_f = float(lat), float(lon)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+            return None
+        if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
+            return None
+        return lat_f, lon_f
+
     def _refresh_weather(self) -> None:
-        if not self.settings.value("opt_weather", True, type=bool):
-            self.weather_by_date = {}
-            self.calendar.set_weather({})
-            return
-        thread = threading.Thread(
-            target=self._weather_worker, name="weather", daemon=True)
-        thread.start()
+        """날씨 갱신을 시작한다. 설정값은 GUI 스레드에서만 읽는다.
 
-    def _weather_worker(self) -> None:
-        city = self.settings.value("weather_city", DEFAULT_CITY,
-                                   type=str)
-        lat = self.settings.value("weather_lat", None)
-        lon = self.settings.value("weather_lon", None)
-        resolved = self.settings.value(
-            "weather_city_resolved", "", type=str)
-        if lat is None or lon is None or resolved != city:
-            if city == DEFAULT_CITY:
-                lat, lon = DEFAULT_LAT_LON
+        이전 구현은 백그라운드 스레드에서 같은 QSettings 객체를
+        읽고 썼다. QSettings 객체를 여러 스레드에서 동시에 쓰는 것은
+        안전하지 않아, 날씨 스레드에는 불변 값만 넘긴다.
+        """
+        def _start():
+            if not self.settings.value("opt_weather", True, type=bool):
+                self.weather_by_date = {}
+                self.calendar.set_weather({})
+                return
+            if self._weather_update_in_progress:
+                self._weather_update_pending = True
+                return
+            city = self.settings.value(
+                "weather_city", DEFAULT_CITY, type=str) or DEFAULT_CITY
+            resolved = self.settings.value(
+                "weather_city_resolved", "", type=str)
+            coords = None
+            if resolved == city:
+                coords = self._valid_lat_lon(
+                    self.settings.value("weather_lat", None),
+                    self.settings.value("weather_lon", None))
+            cache_path = self.store.data_dir / "weather_cache.json"
+            self._weather_update_in_progress = True
+            thread = threading.Thread(
+                target=self._weather_worker,
+                args=(city, coords, cache_path),
+                name="weather", daemon=True)
+            thread.start()
+
+        run_guarded("날씨 갱신 시작", _start)
+
+    def _weather_worker(self, city, coords, cache_path) -> None:
+        """백그라운드 날씨 조회. 위젯/QSettings를 건드리지 않는다."""
+        result = {"days": {}, "city": city, "coords": coords}
+        try:
+            if coords is None:
+                if city == DEFAULT_CITY:
+                    coords = DEFAULT_LAT_LON
+                else:
+                    found = geocode(CITY_ALIASES.get(city, city))
+                    if found is None:
+                        return
+                    coords = self._valid_lat_lon(found[0], found[1])
+                    if coords is None:
+                        return
+                result["coords"] = coords
+            days = get_weather(coords[0], coords[1], cache_path)
+            result["days"] = days if isinstance(days, dict) else {}
+        except Exception:
+            log_exception("날씨 백그라운드 조회")
+        finally:
+            # 완료 신호 자체가 실패해도(창 종료 중 등) 앱을 죽이지 않는다.
+            run_guarded("날씨 완료 신호",
+                        lambda: self.weather_update_done.emit(result))
+
+    def _on_weather_done(self, payload) -> None:
+        self._weather_update_in_progress = False
+        try:
+            # 구버전/테스트가 dict를 직접 보내는 경우도 받아들인다.
+            if isinstance(payload, dict) and "days" in payload:
+                days = payload.get("days") or {}
+                city = payload.get("city")
+                coords = self._valid_lat_lon(
+                    *(payload.get("coords") or (None, None)))
+                if city and coords is not None:
+                    # 좌표 저장은 GUI 스레드에서만 한다.
+                    self.settings.setValue("weather_lat", coords[0])
+                    self.settings.setValue("weather_lon", coords[1])
+                    self.settings.setValue("weather_city_resolved", city)
             else:
-                found = geocode(CITY_ALIASES.get(city, city))
-                if found is None:
-                    self.weather_update_done.emit({})
-                    return
-                lat, lon = found[0], found[1]
-            self.settings.setValue("weather_lat", float(lat))
-            self.settings.setValue("weather_lon", float(lon))
-            self.settings.setValue("weather_city_resolved", city)
-        cache_path = self.store.data_dir / "weather_cache.json"
-        days = get_weather(float(lat), float(lon), cache_path)
-        self.weather_update_done.emit(days)
+                days = payload or {}
 
-    def _on_weather_done(self, days: dict) -> None:
-        result = {}
-        for iso, info in (days or {}).items():
-            try:
-                day = date.fromisoformat(iso)
-            except ValueError:
-                continue
-            icon, label = weather_label(int(info.get("code", -1)))
-            result[day] = {
-                "icon": icon, "label": label,
-                "tmax": info.get("tmax"), "tmin": info.get("tmin"),
-            }
-        self.weather_by_date = result
-        self.calendar.set_weather(result)
-        self._on_date_selected(self.calendar.selected)
+            result = {}
+            if isinstance(days, dict):
+                for iso, info in days.items():
+                    if not isinstance(info, dict):
+                        continue
+                    try:
+                        day = date.fromisoformat(str(iso))
+                        code = int(info.get("code", -1))
+                    except (TypeError, ValueError):
+                        continue
+                    icon, label = weather_label(code)
+                    clean = {"icon": icon, "label": label,
+                             "tmax": None, "tmin": None}
+                    for key in ("tmax", "tmin"):
+                        try:
+                            value = info.get(key)
+                            clean[key] = (float(value)
+                                          if value is not None else None)
+                        except (TypeError, ValueError):
+                            clean[key] = None
+                    result[day] = clean
+            self.weather_by_date = result
+            run_guarded("날씨 달력 반영",
+                        lambda: self.calendar.set_weather(result))
+            run_guarded("날씨 날짜 표시 갱신",
+                        lambda: self._on_date_selected(
+                            self.calendar.selected))
+        except Exception:
+            log_exception("날씨 결과 반영")
+        finally:
+            if self._weather_update_pending:
+                self._weather_update_pending = False
+                self._refresh_weather()
 
     # -- 대한민국 공휴일 정기 업데이트 ----------------------------------------
 
     def _maybe_update_holidays(self) -> None:
-        years = default_update_years()
-        if cache_is_stale(self.holiday_cache, years=years):
-            self._start_holiday_update(manual=False)
+        def _check():
+            years = default_update_years()
+            if cache_is_stale(self.holiday_cache, years=years):
+                self._start_holiday_update(manual=False)
+
+        run_guarded("공휴일 업데이트 필요 확인", _check)
 
     def _start_holiday_update(self, manual=False, done_callback=None):
         if done_callback is not None:
@@ -1700,56 +1840,95 @@ class MainWindow(QMainWindow):
         if self._holiday_update_in_progress:
             return False
         self._holiday_update_in_progress = True
-        thread = threading.Thread(
-            target=self._holiday_update_worker,
-            name="holiday-update", daemon=True)
-        thread.start()
+        try:
+            thread = threading.Thread(
+                target=self._holiday_update_worker,
+                name="holiday-update", daemon=True)
+            thread.start()
+        except Exception:
+            log_exception("공휴일 업데이트 스레드 시작")
+            # 시작 실패를 완료 결과로 바꿔 상태/콜백이 영원히 묶이지 않게 한다.
+            from holidays import HolidayUpdateResult
+            self._on_holiday_update_done(HolidayUpdateResult(
+                success=False,
+                errors=["공휴일 업데이트를 시작하지 못했습니다."]))
+            return False
         return True
 
     def _holiday_update_worker(self) -> None:
-        result = update_holiday_cache(self.holiday_cache_file)
-        self.holiday_update_done.emit(result)
+        try:
+            result = update_holiday_cache(self.holiday_cache_file)
+        except Exception as exc:
+            log_exception("공휴일 백그라운드 업데이트")
+            from holidays import HolidayUpdateResult
+            result = HolidayUpdateResult(
+                success=False,
+                errors=[f"공휴일 업데이트 실패: {exc}"])
+        run_guarded("공휴일 완료 신호",
+                    lambda: self.holiday_update_done.emit(result))
 
     def _on_holiday_update_done(self, result) -> None:
+        # 어떤 단계가 실패해도 진행 중 상태와 콜백 목록은 반드시 정리한다.
         self._holiday_update_in_progress = False
         callbacks = self._holiday_update_callbacks
         self._holiday_update_callbacks = []
         manual = self._holiday_manual_requested
         self._holiday_manual_requested = False
 
-        if result.success:
-            apply_fetched_holidays(result.holidays)
-            self.holiday_cache = HolidayCache(
-                holidays=result.holidays,
-                updated_at=result.updated_at,
-                years=result.years,
-                sources=result.sources,
-            )
-            self.refresh()
-            years = "·".join(str(year) for year in result.years)
-            message = f"{years}년 공휴일 업데이트 완료"
-            if result.sources:
-                message += f" ({', '.join(result.sources)})"
-        else:
-            message = ("공휴일 업데이트에 실패해 기존 데이터를 "
-                       "그대로 사용합니다.")
-            if result.errors:
-                message += f"\n{result.errors[0]}"
+        success = bool(getattr(result, "success", False))
+        message = "공휴일 업데이트에 실패해 기존 데이터를 그대로 사용합니다."
+        try:
+            if success:
+                holidays = getattr(result, "holidays", {}) or {}
+                apply_fetched_holidays(holidays)
+                self.holiday_cache = HolidayCache(
+                    holidays=holidays,
+                    updated_at=getattr(result, "updated_at", None),
+                    years=list(getattr(result, "years", []) or []),
+                    sources=list(getattr(result, "sources", []) or []),
+                )
+                run_guarded("공휴일 업데이트 후 달력 새로고침",
+                            self.refresh)
+                years = "·".join(
+                    str(year) for year in self.holiday_cache.years)
+                message = f"{years}년 공휴일 업데이트 완료"
+                if self.holiday_cache.sources:
+                    message += (
+                        f" ({', '.join(self.holiday_cache.sources)})")
+            else:
+                errors = getattr(result, "errors", []) or []
+                if errors:
+                    message += f"\n{errors[0]}"
+        except Exception:
+            log_exception("공휴일 결과 반영")
+            success = False
+            message = ("공휴일 업데이트 결과를 반영하지 못해 "
+                       "기존 데이터를 그대로 사용합니다.")
 
         last_updated = (self.holiday_cache.updated_at
                         if self.holiday_cache else None)
         for callback in callbacks:
-            callback(result.success, message, last_updated)
+            # 설정 창이 이미 닫혔거나 콜백이 깨져도 앱은 계속 산다.
+            run_guarded("공휴일 업데이트 콜백", callback,
+                        success, message, last_updated)
 
         if manual and not callbacks:
-            if result.success:
-                QMessageBox.information(self, "공휴일 업데이트", message)
+            if success:
+                run_guarded(
+                    "공휴일 업데이트 안내",
+                    lambda: QMessageBox.information(
+                        self, "공휴일 업데이트", message))
             else:
-                QMessageBox.warning(self, "공휴일 업데이트", message)
+                run_guarded(
+                    "공휴일 업데이트 경고",
+                    lambda: QMessageBox.warning(
+                        self, "공휴일 업데이트", message))
         elif manual and self.tray is not None:
-            self.tray.showMessage(
-                "공휴일 업데이트", message,
-                QSystemTrayIcon.MessageIcon.Information, 5000)
+            run_guarded(
+                "공휴일 업데이트 트레이 알림",
+                lambda: self.tray.showMessage(
+                    "공휴일 업데이트", message,
+                    QSystemTrayIcon.MessageIcon.Information, 5000))
 
     def _apply_font(self, font_pt: int) -> None:
         self._apply_appearance(font_pt)
@@ -1767,20 +1946,26 @@ class MainWindow(QMainWindow):
                 key,
                 "Ctrl+Alt+C" if name == "main" else "Ctrl+Alt+M",
                 type=str)
-            ok, reason = self.hotkeys.register(name, sequence, callback)
+            ok, reason = self.hotkeys.register(
+                name, sequence,
+                lambda cb=callback, n=name: run_guarded(
+                    f"전역 단축키({n})", cb))
             if not ok and sequence:
                 failures.append(reason)
         return failures
 
     def _toggle_mini(self) -> None:
-        if self.mini.isVisible():
-            self.mini.hide()
-            self.settings.setValue("mini_visible", False)
-        else:
-            self.mini.show()
-            bring_to_front(
-                self.mini, topmost=self.mini.top_check.isChecked())
-            self.settings.setValue("mini_visible", True)
+        def _toggle():
+            if self.mini.isVisible():
+                self.mini.hide()
+                self.settings.setValue("mini_visible", False)
+            else:
+                self.mini.show()
+                bring_to_front(
+                    self.mini, topmost=self.mini.top_check.isChecked())
+                self.settings.setValue("mini_visible", True)
+
+        run_guarded("미니 달력 켜기/끄기", _toggle)
 
     # -- 메뉴 / 트레이 ---------------------------------------------------------
 
@@ -1894,46 +2079,68 @@ class MainWindow(QMainWindow):
 
     def _restore_window(self) -> None:
         """단축키/트레이로 달력을 최상단에 끌어올린다."""
-        if self.isMinimized():
-            self.showNormal()
-        bring_to_front(self, flash=True)
+        def _restore():
+            if self.isMinimized():
+                self.showNormal()
+            bring_to_front(self, flash=True)
+
+        run_guarded("달력 창 복원", _restore)
+
+    def _save_window_state(self) -> None:
+        run_guarded(
+            "미니 달력 상태 저장",
+            lambda: self.settings.setValue(
+                "mini_geometry", self.mini.saveGeometry()))
+        run_guarded(
+            "미니 달력 표시 상태 저장",
+            lambda: self.settings.setValue(
+                "mini_visible", self.mini.isVisible()))
 
     def _quit_app(self) -> None:
         self._force_quit = True
-        self.settings.setValue("mini_geometry",
-                               self.mini.saveGeometry())
-        self.settings.setValue("mini_visible", self.mini.isVisible())
-        self.mini.allow_close = True
-        self.hotkeys.unregister_all()
+        self._save_window_state()
+        if hasattr(self, "mini"):
+            self.mini.allow_close = True
+        if hasattr(self, "hotkeys"):
+            run_guarded("전역 단축키 해제",
+                        self.hotkeys.unregister_all)
         QApplication.quit()
 
     def _tray_notify(self, event: Event) -> None:
         if self.tray is not None:
-            self.tray.showMessage(
-                "⏰ 알람", event.title,
-                QSystemTrayIcon.MessageIcon.Information, 10_000)
+            run_guarded(
+                "알람 트레이 알림",
+                lambda: self.tray.showMessage(
+                    "⏰ 알람", event.title,
+                    QSystemTrayIcon.MessageIcon.Information, 10_000))
 
     def closeEvent(self, event):  # noqa: N802
-        minimize = self.settings.value(
-            "minimize_to_tray", True, type=bool)
-        if (self.tray is not None and minimize
+        minimize = True
+        try:
+            minimize = self.settings.value(
+                "minimize_to_tray", True, type=bool)
+        except Exception:
+            log_exception("트레이 최소화 설정 읽기")
+        if (getattr(self, "tray", None) is not None and minimize
                 and not self._force_quit):
             event.ignore()
             self.hide()
-            self.tray.showMessage(
-                "달력 메모",
-                "트레이에서 계속 실행 중입니다. 알람은 그대로 울립니다.",
-                QSystemTrayIcon.MessageIcon.Information, 3000)
-        else:
-            self.settings.setValue("mini_geometry",
-                                   self.mini.saveGeometry())
-            self.settings.setValue("mini_visible",
-                                   self.mini.isVisible())
+            run_guarded(
+                "트레이 실행 안내",
+                lambda: self.tray.showMessage(
+                    "달력 메모",
+                    "트레이에서 계속 실행 중입니다. 알람은 그대로 울립니다.",
+                    QSystemTrayIcon.MessageIcon.Information, 3000))
+            return
+        self._save_window_state()
+        if hasattr(self, "mini"):
             self.mini.allow_close = True
-            self.mini.close()
-            self.hotkeys.unregister_all()
-            super().closeEvent(event)
-            QApplication.quit()
+            run_guarded("미니 달력 닫기", self.mini.close)
+        if hasattr(self, "hotkeys"):
+            run_guarded("전역 단축키 해제",
+                        self.hotkeys.unregister_all)
+        super().closeEvent(event)
+        QApplication.quit()
 
 
 SINGLE_INSTANCE_NAME = "CalendarMemo-single-instance"
@@ -1945,29 +2152,37 @@ def _claim_single_instance(minimized: bool):
     중복 실행되면 알람이 두 번 울리고 전역 단축키도 겹치므로,
     두 번째 실행은 기존 인스턴스에 신호만 보내고 종료한다.
     자동 실행(--minimized)으로 뜬 경우에는 창을 띄우지 않는다.
+    로컬 소켓 확인이 실패하면 앱을 죽이지 않고 단일 실행 서버 없이
+    계속 시작한다(기존 인스턴스를 종료시키는 일은 없다).
     """
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
-    socket = QLocalSocket()
-    socket.connectToServer(SINGLE_INSTANCE_NAME)
-    if socket.waitForConnected(300):
-        if not minimized:
-            socket.write(b"show")
-            socket.flush()
-            socket.waitForBytesWritten(300)
-        socket.disconnectFromServer()
-        return None
+    try:
+        socket = QLocalSocket()
+        socket.connectToServer(SINGLE_INSTANCE_NAME)
+        if socket.waitForConnected(300):
+            if not minimized:
+                socket.write(b"show")
+                socket.flush()
+                socket.waitForBytesWritten(300)
+            socket.disconnectFromServer()
+            return None
 
-    server = QLocalServer()
-    QLocalServer.removeServer(SINGLE_INSTANCE_NAME)
-    if not server.listen(SINGLE_INSTANCE_NAME):
+        server = QLocalServer()
+        QLocalServer.removeServer(SINGLE_INSTANCE_NAME)
+        # listen 실패해도 서버 객체를 돌려줘 앱은 계속 실행한다.
+        server.listen(SINGLE_INSTANCE_NAME)
         return server
-    return server
+    except Exception:
+        log_exception("중복 실행 확인")
+        return QLocalServer()
 
 
 def main() -> int:
     minimized = MINIMIZED_ARG in sys.argv[1:]
-    app = QApplication(sys.argv)
+    # 데이터 폴더를 알기 전 시작 오류도 기본 폴더 crash.log에 남긴다.
+    configure_crash_logging(default_data_dir())
+    app = SafeApplication(sys.argv)
     app.setApplicationName("CalendarMemo")
     app.setOrganizationName("CalendarMemo")
     app.setQuitOnLastWindowClosed(False)
@@ -1976,31 +2191,49 @@ def main() -> int:
     if server is None:
         return 0
 
-    # 설정에서 데이터 폴더를 바꿨으면 그 폴더를 쓴다 (동기화 폴더 등).
-    settings = QSettings("CalendarMemo", "CalendarMemo")
-    # 통째로 백업 설치가 남긴 설정이 있으면 먼저 적용한다.
-    apply_pending_settings(
-        settings,
-        [default_data_dir(),
-         settings.value("data_dir", "", type=str).strip() or None])
-    data_dir = settings.value("data_dir", "", type=str).strip()
-    store = Store(Path(data_dir) if data_dir else None)
-    window = MainWindow(store)
+    try:
+        # 설정에서 데이터 폴더를 바꿨으면 그 폴더를 쓴다 (동기화 폴더 등).
+        settings = QSettings("CalendarMemo", "CalendarMemo")
+        # 통째로 백업 설치가 남긴 설정이 있으면 먼저 적용한다.
+        apply_pending_settings(
+            settings,
+            [default_data_dir(),
+             settings.value("data_dir", "", type=str).strip() or None])
+        data_dir = settings.value("data_dir", "", type=str).strip()
+        store = Store(Path(data_dir) if data_dir else None)
+        configure_crash_logging(store.data_dir)
+        window = MainWindow(store)
+    except Exception:
+        log_exception("프로그램 시작")
+        QMessageBox.critical(
+            None, "달력 메모 시작 실패",
+            "프로그램을 시작하지 못했습니다.\n"
+            f"오류 기록: {crash_log_path()}\n"
+            "이 파일을 보내주시면 원인을 확인할 수 있습니다.")
+        return 1
 
     def _on_second_launch() -> None:
-        connection = server.nextPendingConnection()
-        if connection is None:
-            return
-        connection.waitForReadyRead(300)
-        if b"show" in bytes(connection.readAll()):
-            window._restore_window()
-        connection.disconnectFromServer()
+        def _handle():
+            connection = server.nextPendingConnection()
+            if connection is None:
+                return
+            try:
+                connection.waitForReadyRead(300)
+                if b"show" in bytes(connection.readAll()):
+                    window._restore_window()
+            finally:
+                connection.disconnectFromServer()
+
+        run_guarded("두 번째 실행 신호 처리", _handle)
 
     server.newConnection.connect(_on_second_launch)
 
-    if sys.platform == "win32" and window.settings.value(
-            "autostart", False, type=bool):
-        set_autostart(True)
+    if sys.platform == "win32":
+        run_guarded(
+            "자동 실행 등록 확인",
+            lambda: set_autostart(True)
+            if window.settings.value("autostart", False, type=bool)
+            else None)
 
     if not minimized or window.tray is None:
         window.show()

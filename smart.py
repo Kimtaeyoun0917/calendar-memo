@@ -430,7 +430,9 @@ def parse_natural(text: str, today: date | None = None,
     """한국어 자연어 일정을 파싱한다.
 
     반환 dict: date, start_time, end_time, title, all_day.
-    날짜 표현이 없으면 today, 시간 표현이 없으면 종일 일정이다.
+    날짜 표현이 없으면 today, 시간 표현이 없으면 현재 시각(now의
+    시:분)을 시작 시간으로 쓴다. 날짜만 말했으면 그 날짜의 현재
+    시각이다. 날짜/시간 표현은 제목에서 제거한다.
     날짜/시간 표현을 떼고 남은 제목이 비면 None.
 
     >>> parse_natural("금요일 오후 3시 병원", today=date(2026, 12, 16))
@@ -439,8 +441,9 @@ def parse_natural(text: str, today: date | None = None,
     if not text or not text.strip():
         return None
     text = text.strip()
+    moment = now or datetime.now()
     if today is None:
-        today = now.date() if now is not None else date.today()
+        today = moment.date()
 
     spans: list[tuple[int, int]] = []
 
@@ -479,13 +482,20 @@ def parse_natural(text: str, today: date | None = None,
 
     # 소요시간: 종료가 아직 없을 때만 시작+소요시간으로 종료를 정한다.
     duration = _find_duration(text, spans)
+    duration_minutes = None
     if duration is not None:
-        d_start, d_end, minutes = duration
+        d_start, d_end, duration_minutes = duration
         spans.append((d_start, d_end))
-        if start_time is not None and end_time is None:
-            end_minutes = start_time.hour * 60 + start_time.minute + minutes
-            end_minutes = min(end_minutes, 23 * 60 + 59)  # 자정 넘으면 캡
-            end_time = time(end_minutes // 60, end_minutes % 60)
+
+    # 시간을 말하지 않았으면 종일이 아니라 현재 시각으로 넣는다.
+    # (날짜만 말했으면 그 날짜의 현재 시각, 날짜도 없으면 오늘 현재 시각)
+    if start_time is None:
+        start_time = moment.time().replace(second=0, microsecond=0)
+    if duration_minutes is not None and end_time is None:
+        end_minutes = (start_time.hour * 60 + start_time.minute
+                       + duration_minutes)
+        end_minutes = min(end_minutes, 23 * 60 + 59)  # 자정 넘으면 캡
+        end_time = time(end_minutes // 60, end_minutes % 60)
 
     title = _clean_title(text, spans)
     if not title:
@@ -493,9 +503,9 @@ def parse_natural(text: str, today: date | None = None,
     return {
         "date": day,
         "start_time": start_time,
-        "end_time": end_time if start_time is not None else None,
+        "end_time": end_time,
         "title": title,
-        "all_day": start_time is None,
+        "all_day": False,
     }
 
 

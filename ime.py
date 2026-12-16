@@ -15,6 +15,8 @@ import sys
 from PyQt6.QtCore import QEvent, QObject, QTimer
 from PyQt6.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
 
+from crashlog import log_exception, run_guarded
+
 # imm32 변환 모드 상수
 IME_CMODE_NATIVE = 0x0001      # 한글(자국어) 입력 모드
 IME_CMODE_FULLSHAPE = 0x0008   # 전각 문자 모드
@@ -40,6 +42,17 @@ def set_korean_ime(hwnd: int) -> bool:
         import ctypes
 
         imm32 = ctypes.windll.imm32
+        # HIMC는 포인터다. 기본 int 반환으로 두면 64비트에서 잘릴 수 있다.
+        imm32.ImmGetContext.argtypes = [ctypes.c_void_p]
+        imm32.ImmGetContext.restype = ctypes.c_void_p
+        imm32.ImmSetOpenStatus.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+        imm32.ImmSetOpenStatus.restype = ctypes.c_bool
+        imm32.ImmSetConversionStatus.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        imm32.ImmSetConversionStatus.restype = ctypes.c_bool
+        imm32.ImmReleaseContext.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p]
+        imm32.ImmReleaseContext.restype = ctypes.c_bool
         handle = ctypes.c_void_p(int(hwnd))
         context = imm32.ImmGetContext(handle)
         if not context:
@@ -52,6 +65,7 @@ def set_korean_ime(hwnd: int) -> bool:
         finally:
             imm32.ImmReleaseContext(handle, context)
     except Exception:
+        log_exception("한글 IME 전환")
         return False
 
 
@@ -68,22 +82,29 @@ class KoreanImeHelper(QObject):
         self._setter = setter
 
     def enabled(self) -> bool:
-        return bool(self.settings.value(SETTINGS_KEY, True, type=bool))
+        try:
+            return bool(self.settings.value(
+                SETTINGS_KEY, True, type=bool))
+        except Exception:
+            log_exception("한글 IME 설정 읽기")
+            return False
 
     def apply_to(self, widget) -> None:
         """위젯에 한글 모드를 적용한다 (설정 꺼짐이면 아무것도 안 함)."""
         if not self.enabled():
             return
-        try:
-            self._setter(int(widget.winId()))
-        except Exception:
-            pass
+        # 위젯이 이미 삭제됐으면 winId()에서 RuntimeError가 날 수 있다.
+        run_guarded("한글 IME 적용",
+                    lambda: self._setter(int(widget.winId())))
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 이름)
-        if (event.type() == QEvent.Type.FocusIn
-                and isinstance(obj, _TEXT_WIDGETS)):
-            self.apply_to(obj)
-            # 포커스가 완전히 자리 잡은 뒤 한 번 더 적용한다.
-            # (창이 막 열린 직후에는 IME 컨텍스트가 없을 수 있다)
-            QTimer.singleShot(50, lambda: self.apply_to(obj))
+        try:
+            if (event.type() == QEvent.Type.FocusIn
+                    and isinstance(obj, _TEXT_WIDGETS)):
+                self.apply_to(obj)
+                # 포커스가 완전히 자리 잡은 뒤 한 번 더 적용한다.
+                # (창이 막 열린 직후에는 IME 컨텍스트가 없을 수 있다)
+                QTimer.singleShot(50, lambda: self.apply_to(obj))
+        except Exception:
+            log_exception("한글 IME 포커스 처리")
         return False

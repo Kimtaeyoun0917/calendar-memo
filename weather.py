@@ -253,7 +253,7 @@ def get_weather(lat: float, lon: float, cache_path,
         if cache_path:
             try:
                 save_weather_cache(cache_path, fetched, lat, lon)
-            except OSError:
+            except Exception:
                 pass  # 캐시 저장 실패가 예보 반환을 막으면 안 된다
         return fetched
     if same_place and cached_days:
