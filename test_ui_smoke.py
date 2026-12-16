@@ -15,6 +15,9 @@ from datetime import date, time, timedelta
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# 실제 사용자 설정을 건드리지 않게 설정 폴더를 임시로 격리한다.
+_SMOKE_TMP = Path(tempfile.mkdtemp(prefix="calendar-memo-smoke-"))
+os.environ["XDG_CONFIG_HOME"] = str(_SMOKE_TMP / "config")
 
 try:
     from PyQt6.QtCore import QMimeData, QSettings, Qt, QUrl
@@ -48,13 +51,12 @@ def find_button(root, text):
 
 
 def main():
-    tmp = Path(tempfile.mkdtemp(prefix="calendar-memo-smoke-"))
+    tmp = _SMOKE_TMP
+    app = QApplication(sys.argv)
     # QSettings를 임시 폴더로 격리 (실제 설정 오염 방지)
     QSettings.setDefaultFormat(QSettings.Format.IniFormat)
     QSettings.setPath(QSettings.Format.IniFormat,
                       QSettings.Scope.UserScope, str(tmp / "config"))
-
-    app = QApplication(sys.argv)
     app.setApplicationName("CalendarMemoSmoke")
     app.setOrganizationName("CalendarMemoSmoke")
     app.setQuitOnLastWindowClosed(False)
@@ -254,13 +256,10 @@ def main():
     win.calendar.select(today)
     win.refresh()
     # 목록에서 회의 일정 선택 후 삭제 (질문 박스는 자동 '예')
-    target_item = None
-    for i in range(win.event_list.count()):
-        item = win.event_list.item(i)
-        if item.data(Qt.ItemDataRole.UserRole) == meeting.id:
-            target_item = item
-    check("일정 목록에 회의 표시", target_item is not None)
-    win.event_list.setCurrentItem(target_item)
+    target_card = next(
+        (c for c in win.event_cards if c.event_id == meeting.id), None)
+    check("일정 카드에 회의 표시", target_card is not None)
+    win._select_card(meeting.id)
     win._delete_selected()
     app.processEvents()
     check("삭제하면 휴지통으로",
@@ -448,6 +447,111 @@ def main():
         popup._on_confirm()
     app.processEvents()
     check("팝업 확인 후 정리", len(win.scheduler.open_popups) == 0)
+
+    print("[폰트 크기 전체 스케일]")
+    win.calendar.select(today)
+    win.refresh()
+    app.processEvents()
+    win._apply_font(16)
+    app.processEvents()
+    check("월 제목 폰트 비례 확대",
+          win.month_title.font().pointSize() == 28)
+    check("앱 제목 폰트 비례 확대",
+          win.app_title.font().pointSize() == 21)
+    check("달력 폰트 반영", win.calendar.font_pt == 16)
+    check("추가 버튼 크기 비례 확대", win.add_btn.width() > 52)
+    check("일정 카드 제목 폰트 비례 확대",
+          bool(win.event_cards)
+          and win.event_cards[0].title_label.font().pointSize() == 18)
+    win._apply_font(10)
+    app.processEvents()
+    check("폰트 축소 복귀", win.month_title.font().pointSize() == 22
+          and win.add_btn.width() == 52)
+
+    print("[달력/일정 영역 높이 조절·접기]")
+    win.resize(980, 860)
+    app.processEvents()
+    win.splitter.setSizes([320, 420])
+    app.processEvents()
+    check("스플리터 높이 조절 반영",
+          win.splitter.sizes()[1] > 300)
+    win._on_splitter_moved(0, 1)
+    check("스플리터 비율 저장",
+          bool(win.settings.value("splitter_sizes", None)))
+    find_button(win, "일정 접기").click()
+    app.processEvents()
+    check("일정 영역 접힘", win.splitter.sizes()[1] == 0
+          and win.settings.value(
+              "day_panel_collapsed", False, type=bool))
+    check("접힌 뒤 펼치기 버튼 표시",
+          win.panel_toggle_btn.text() == "일정 펼치기")
+    win.panel_toggle_btn.click()
+    app.processEvents()
+    check("일정 영역 다시 펼침", win.splitter.sizes()[1] > 0
+          and not win.settings.value(
+              "day_panel_collapsed", True, type=bool))
+
+    print("[다크 모드]")
+    win.settings.setValue("theme_mode", "dark")
+    win._apply_appearance(win.font_pt)
+    app.processEvents()
+    check("다크 테마 적용", win.theme.dark and win.calendar.dark
+          and win.mini.theme.dark)
+    check("앱 스타일시트 다크 배경",
+          "#161a21" in app.styleSheet())
+    dark_popup = AlarmPopup(alarm, today, event, dark=True)
+    dark_popup.show()
+    app.processEvents()
+    check("알람 팝업 다크 테마", dark_popup.theme.dark
+          and dark_popup.isVisible())
+    dark_popup._on_confirm()
+    app.processEvents()
+    # 설정 창에서 테마를 라이트로 바꿔 저장하는 경로
+    dlg = SettingsDialog(win.settings, parent=win)
+    dlg.show()
+    for i in range(dlg.theme_combo.count()):
+        if dlg.theme_combo.itemData(i) == "light":
+            dlg.theme_combo.setCurrentIndex(i)
+    dlg._on_save()
+    app.processEvents()
+    check("설정에서 테마 저장",
+          win.settings.value("theme_mode", "", type=str) == "light")
+    win._apply_appearance(win.font_pt)
+    app.processEvents()
+    check("라이트 테마 복귀", not win.theme.dark
+          and not win.calendar.dark)
+
+    print("[일정 카드 다단 레이아웃]")
+    for i in range(6):
+        store.add_event(Event(
+            id=None, title=f"다단 테스트 {i}", date=today,
+            start_time=time(8 + i, 0), end_time=time(8 + i, 30)))
+    win.calendar.select(today)
+    win.refresh()
+    win.resize(1500, 900)
+    app.processEvents()
+    win._relayout_cards(force=True)
+    app.processEvents()
+    check("넓은 창에서 3단 이상", win._grid_columns >= 3)
+    positions = set()
+    for card in win.event_cards:
+        idx = win.event_grid.indexOf(card)
+        row, col, _rs, _cs = win.event_grid.getItemPosition(idx)
+        positions.add((row, col))
+    check("카드 위치 겹침 없음",
+          len(positions) == len(win.event_cards))
+    win.resize(560, 900)
+    app.processEvents()
+    win._relayout_cards(force=True)
+    app.processEvents()
+    check("중간 너비에서 2단", win._grid_columns == 2)
+    win.resize(430, 900)
+    app.processEvents()
+    win._relayout_cards(force=True)
+    app.processEvents()
+    check("좁은 창에서 1단", win._grid_columns == 1)
+    win.resize(980, 860)
+    app.processEvents()
 
     print("[종료 경로]")
     win.mini.allow_close = True

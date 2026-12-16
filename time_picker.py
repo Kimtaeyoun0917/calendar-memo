@@ -10,6 +10,7 @@ from datetime import time as dtime
 
 from PyQt6.QtCore import QTime, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QApplication,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -30,13 +31,19 @@ class _TimePopup(QWidget):
         self._hour = current.hour()
         self._minute = current.minute()
 
+        app = QApplication.instance()
+        font_pt = app.font().pointSize() if app is not None else 10
+        from theme import scaled
+        self._font_pt = font_pt
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(6)
+        m = scaled(10, font_pt)
+        layout.setContentsMargins(m, m, m, m)
+        layout.setSpacing(scaled(6, font_pt))
 
         self.preview = QLabel("")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setStyleSheet("font-size:16px; font-weight:bold;")
+        self.preview.setStyleSheet(
+            f"font-size:{font_pt + 6}pt; font-weight:bold;")
         layout.addWidget(self.preview)
 
         layout.addWidget(QLabel("<b>시</b>"))
@@ -45,7 +52,7 @@ class _TimePopup(QWidget):
         self._hour_buttons = []
         for hour in range(24):
             btn = QPushButton(str(hour))
-            btn.setFixedSize(38, 28)
+            btn.setFixedSize(scaled(38, font_pt), scaled(28, font_pt))
             btn.setCheckable(True)
             btn.clicked.connect(
                 lambda _checked=False, h=hour: self._set_hour(h))
@@ -59,7 +66,7 @@ class _TimePopup(QWidget):
         self._minute_buttons = []
         for i, minute in enumerate(range(0, 60, 5)):
             btn = QPushButton(f"{minute:02d}")
-            btn.setFixedSize(38, 28)
+            btn.setFixedSize(scaled(38, font_pt), scaled(28, font_pt))
             btn.setCheckable(True)
             btn.clicked.connect(
                 lambda _checked=False, m=minute: self._set_minute(m))

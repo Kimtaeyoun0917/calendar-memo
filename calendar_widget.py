@@ -19,13 +19,9 @@ from PyQt6.QtWidgets import (
 
 from db import Event, is_repeating
 from holidays import holiday_name
+from theme import DARK, LIGHT, event_colors, scaled
 
 WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"]
-SUNDAY_COLOR = "#e53935"
-SATURDAY_COLOR = "#1e6fd9"
-TODAY_COLOR = "#2563eb"
-SELECTED_BG = "#e3eefc"
-OTHER_MONTH_COLOR = "#b0b7c3"
 MONTH_MAX_LABELS = 3
 WEEK_MAX_LABELS = 8
 
@@ -39,36 +35,40 @@ class DayCell(QFrame):
     def __init__(self, day: date, in_month: bool, font_pt: int = 10,
                  max_labels: int = MONTH_MAX_LABELS,
                  show_count: bool = True, weather: dict | None = None,
-                 parent=None):
+                 dark: bool = False, parent=None):
         super().__init__(parent)
         self.day = day
         self.in_month = in_month
         self.font_pt = font_pt
+        self.theme = DARK if dark else LIGHT
         self.max_labels = max_labels
         self.show_count = show_count
         self.holiday = holiday_name(day)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
-        self.setMinimumSize(72, 64)
+        self.setMinimumSize(scaled(54, font_pt), scaled(70, font_pt))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 3, 4, 3)
-        layout.setSpacing(2)
+        m = scaled(4, font_pt)
+        layout.setContentsMargins(m, scaled(3, font_pt), m,
+                                  scaled(3, font_pt))
+        layout.setSpacing(scaled(2, font_pt))
 
         top = QHBoxLayout()
         top.setSpacing(2)
         self.number = QLabel(str(day.day))
         self.number.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        size = max(24, font_pt * 2 + 6)
+        size = max(21, scaled(23, font_pt))
         self.number.setFixedSize(size, size)
         top.addWidget(self.number)
 
         # 날씨 (아이콘 + 최고/최저)
         self.weather_label = QLabel("")
         self.weather_label.setStyleSheet(
-            f"color:#5a6577; font-size:{max(9, font_pt - 1)}px;")
+            f"color:{self.theme.muted};"
+            f" font-size:{max(8, font_pt - 1)}pt;")
         if weather:
             icon = weather.get("icon", "")
             tmax = weather.get("tmax")
@@ -85,16 +85,18 @@ class DayCell(QFrame):
         self.count_label = QLabel("")
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.count_label.setStyleSheet(
-            "background:#2563eb; color:white; border-radius:8px;"
-            f" padding:0 5px; font-size:{max(9, font_pt - 1)}px;"
-            " font-weight:bold;")
+            f"background:{self.theme.accent};"
+            f" color:{self.theme.on_accent};"
+            f" border-radius:{scaled(8, font_pt)}px;"
+            f" padding:0 {scaled(5, font_pt)}px;"
+            f" font-size:{max(8, font_pt - 1)}pt; font-weight:bold;")
         self.count_label.hide()
         top.addWidget(self.count_label)
         layout.addLayout(top)
 
         self.holiday_label = QLabel(self.holiday or "")
         self.holiday_label.setStyleSheet(
-            f"color:{SUNDAY_COLOR}; font-size:{max(9, font_pt)}px;")
+            f"color:{self.theme.sunday}; font-size:{font_pt}pt;")
         self.holiday_label.setToolTip(self.holiday or "")
         if self.holiday and in_month:
             layout.addWidget(self.holiday_label)
@@ -104,6 +106,7 @@ class DayCell(QFrame):
         self.event_labels: list[QLabel] = []
         for _ in range(max_labels + 1):  # 일정 라벨 + "+n"
             label = QLabel("")
+            label.setFixedHeight(scaled(18, font_pt))
             label.hide()
             layout.addWidget(label)
             self.event_labels.append(label)
@@ -115,13 +118,13 @@ class DayCell(QFrame):
         today = date.today()
         weekday = (self.day.weekday() + 1) % 7  # 일=0 ... 토=6
         if not self.in_month:
-            color = OTHER_MONTH_COLOR
+            color = self.theme.other_month
         elif weekday == 0 or self.holiday:
-            color = SUNDAY_COLOR
+            color = self.theme.sunday
         elif weekday == 6:
-            color = SATURDAY_COLOR
+            color = self.theme.saturday
         else:
-            color = "#222222"
+            color = self.theme.text
 
         font = QFont()
         font.setPointSize(self.font_pt + 1)
@@ -129,13 +132,14 @@ class DayCell(QFrame):
             # 오늘: 파란 원 + 흰 글자
             font.setBold(True)
             self.number.setStyleSheet(
-                f"background:{TODAY_COLOR}; color:white;"
+                f"background:{self.theme.accent};"
+                f" color:{self.theme.on_accent};"
                 f" border-radius:{self.number.width() // 2}px;"
                 " font-weight:bold;")
         elif selected:
             font.setBold(True)
             self.number.setStyleSheet(
-                f"color:{color}; border:2px solid {TODAY_COLOR};"
+                f"color:{color}; border:2px solid {self.theme.accent};"
                 f" border-radius:{self.number.width() // 2}px;"
                 " font-weight:bold;")
         else:
@@ -144,7 +148,8 @@ class DayCell(QFrame):
 
     def set_selected(self, selected: bool) -> None:
         self.setStyleSheet(
-            f"DayCell {{ background:{SELECTED_BG}; border-radius:8px; }}"
+            f"DayCell {{ background:{self.theme.selected_bg};"
+            f" border-radius:{scaled(8, self.font_pt)}px; }}"
             if selected else
             "DayCell { background:transparent; }")
         self._apply_number_style(selected)
@@ -165,11 +170,13 @@ class DayCell(QFrame):
             if is_repeating(ev):
                 text = f"🔁{text}"
             label = self.event_labels[i]
-            bg = ev.color or "#dbeafe"
+            bg, fg, _accent = event_colors(ev.color, self.theme.dark)
             label.setStyleSheet(
-                f"background:{bg}; color:#1e3a5f; border-radius:4px;"
-                f" padding:1px 4px;"
-                f" font-size:{max(10, self.font_pt + 1)}px;")
+                f"background:{bg}; color:{fg};"
+                f" border-radius:{scaled(4, self.font_pt)}px;"
+                f" padding:{scaled(1, self.font_pt)}px"
+                f" {scaled(4, self.font_pt)}px;"
+                f" font-size:{self.font_pt + 1}pt;")
             label.setText(text)
             label.setToolTip(ev.title)
             label.show()
@@ -178,8 +185,9 @@ class DayCell(QFrame):
             label = self.event_labels[self.max_labels]
             label.setText(f"+{extra}")
             label.setStyleSheet(
-                "background:transparent; color:#5a6577;"
-                f" padding:0 4px; font-size:{max(10, self.font_pt + 1)}px;")
+                f"background:transparent; color:{self.theme.muted};"
+                f" padding:0 {scaled(4, self.font_pt)}px;"
+                f" font-size:{self.font_pt + 1}pt;")
             label.show()
 
     def mousePressEvent(self, event):  # noqa: N802 (Qt 이름)
@@ -196,24 +204,27 @@ class _HourRow(QFrame):
 
     double_clicked = pyqtSignal(date, time)
 
-    def __init__(self, day: date, hour: int, font_pt: int, parent=None):
+    def __init__(self, day: date, hour: int, font_pt: int,
+                 dark: bool = False, parent=None):
         super().__init__(parent)
         self.day = day
         self.hour = hour
+        self.theme = DARK if dark else LIGHT
         self.setStyleSheet(
-            "_HourRow { border-top:1px solid #e5e9f0; }")
+            f"_HourRow {{ border-top:1px solid {self.theme.border}; }}")
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 3, 6, 3)
-        layout.setSpacing(8)
+        layout.setContentsMargins(scaled(6, font_pt), scaled(3, font_pt),
+                                  scaled(6, font_pt), scaled(3, font_pt))
+        layout.setSpacing(scaled(8, font_pt))
         label = QLabel(f"{hour:02d}:00")
         label.setStyleSheet(
-            f"color:#8a94a6; font-size:{max(9, font_pt)}px;")
-        label.setFixedWidth(48)
+            f"color:{self.theme.muted}; font-size:{font_pt}pt;")
+        label.setFixedWidth(scaled(48, font_pt))
         layout.addWidget(label)
         self.chips = QHBoxLayout()
         self.chips.setSpacing(4)
         layout.addLayout(self.chips, stretch=1)
-        self.setMinimumHeight(30)
+        self.setMinimumHeight(scaled(30, font_pt))
 
     def add_event(self, ev: Event, font_pt: int) -> None:
         text = ev.title
@@ -222,10 +233,12 @@ class _HourRow(QFrame):
             if ev.end_time:
                 text += f"~{ev.end_time.strftime('%H:%M')}"
         chip = QLabel(text)
-        bg = ev.color or "#dbeafe"
+        bg, fg, _accent = event_colors(ev.color, self.theme.dark)
         chip.setStyleSheet(
-            f"background:{bg}; color:#1e3a5f; border-radius:6px;"
-            f" padding:3px 8px; font-size:{max(10, font_pt + 1)}px;")
+            f"background:{bg}; color:{fg};"
+            f" border-radius:{scaled(6, font_pt)}px;"
+            f" padding:{scaled(3, font_pt)}px {scaled(8, font_pt)}px;"
+            f" font-size:{font_pt + 1}pt;")
         chip.setToolTip(ev.memo or ev.title)
         self.chips.addWidget(chip)
 
@@ -246,9 +259,11 @@ class CalendarWidget(QWidget):
     month_changed = pyqtSignal()   # 보이는 범위가 바뀜 (구 이름 유지)
     range_changed = pyqtSignal()
 
-    def __init__(self, font_pt: int = 10, parent=None):
+    def __init__(self, font_pt: int = 10, dark: bool = False,
+                 parent=None):
         super().__init__(parent)
         self.font_pt = font_pt
+        self.dark = dark
         self.view_mode = "month"          # month | week | day
         self.current = date.today().replace(day=1)  # 월간 기준 달의 1일
         self.anchor = date.today()        # 주간/일간 기준 날짜
@@ -260,25 +275,19 @@ class CalendarWidget(QWidget):
         self._events_by_date: dict[date, list[Event]] = {}
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(4, 4, 4, 4)
-        root.setSpacing(4)
+        m = scaled(4, font_pt)
+        root.setContentsMargins(m, m, m, m)
+        root.setSpacing(m)
         self.root = root
 
         self.weekday_row = QHBoxLayout()
         self.weekday_labels = []
-        for col, name in enumerate(WEEKDAYS):
+        for name in WEEKDAYS:
             label = QLabel(name)
             self.weekday_labels.append(label)
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            if col == 0:
-                label.setStyleSheet(
-                    f"color:{SUNDAY_COLOR}; font-weight:bold;")
-            elif col == 6:
-                label.setStyleSheet(
-                    f"color:{SATURDAY_COLOR}; font-weight:bold;")
-            else:
-                label.setStyleSheet("color:#5a6577; font-weight:bold;")
             self.weekday_row.addWidget(label, stretch=1)
+        self._style_weekdays()
         root.addLayout(self.weekday_row)
 
         self.body = QWidget()
@@ -303,12 +312,33 @@ class CalendarWidget(QWidget):
         if font_pt == self.font_pt:
             return
         self.font_pt = font_pt
-        for label in self.weekday_labels:
-            font = label.font()
-            font.setPointSize(font_pt)
-            label.setFont(font)
+        self._style_weekdays()
+        m = scaled(4, font_pt)
+        self.root.setContentsMargins(m, m, m, m)
+        self.root.setSpacing(m)
         self._rebuild()
         self._emit_range_changed()
+
+    def _style_weekdays(self) -> None:
+        theme = DARK if self.dark else LIGHT
+        for col, label in enumerate(self.weekday_labels):
+            if col == 0:
+                color = theme.sunday
+            elif col == 6:
+                color = theme.saturday
+            else:
+                color = theme.muted
+            label.setStyleSheet(
+                f"color:{color}; font-weight:bold;"
+                f" font-size:{self.font_pt}pt;")
+
+    def set_theme(self, dark: bool) -> None:
+        if dark == self.dark:
+            return
+        self.dark = dark
+        self._style_weekdays()
+        self._rebuild()
+        self.set_events(self._events_by_date)
 
     def set_options(self, show_count: bool, show_weather: bool) -> None:
         self.show_count = show_count
@@ -460,7 +490,8 @@ class CalendarWidget(QWidget):
             cell = DayCell(day, in_month, self.font_pt,
                            max_labels=max_labels,
                            show_count=self.show_count,
-                           weather=self._weather_for(day))
+                           weather=self._weather_for(day),
+                           dark=self.dark)
             cell.clicked.connect(self.select)
             cell.double_clicked.connect(self.date_double_clicked.emit)
             grid.addWidget(cell, i // 7, i % 7)
@@ -490,7 +521,9 @@ class CalendarWidget(QWidget):
                 f"{weather.get('icon', '')} {weather.get('label', '')}")
         if header_parts:
             label = QLabel("   ".join(header_parts))
-            label.setStyleSheet("color:#5a6577; padding:2px 6px;")
+            theme = DARK if self.dark else LIGHT
+            label.setStyleSheet(
+                f"color:{theme.muted}; padding:2px 6px;")
             self.body_layout.addWidget(label)
 
         self._day_scroll = QScrollArea()
@@ -515,22 +548,26 @@ class CalendarWidget(QWidget):
             row = QHBoxLayout()
             row.setContentsMargins(6, 4, 6, 4)
             label = QLabel("종일")
-            label.setFixedWidth(48)
-            label.setStyleSheet("color:#8a94a6;")
+            label.setFixedWidth(scaled(48, self.font_pt))
+            theme = DARK if self.dark else LIGHT
+            label.setStyleSheet(f"color:{theme.muted};")
             row.addWidget(label)
             for ev in all_day:
                 chip = QLabel(ev.title)
-                bg = ev.color or "#dbeafe"
+                bg, fg, _accent = event_colors(ev.color, self.dark)
                 chip.setStyleSheet(
-                    f"background:{bg}; color:#1e3a5f; border-radius:6px;"
-                    " padding:3px 8px;")
+                    f"background:{bg}; color:{fg};"
+                    f" border-radius:{scaled(6, self.font_pt)}px;"
+                    f" padding:{scaled(3, self.font_pt)}px"
+                    f" {scaled(8, self.font_pt)}px;"
+                    f" font-size:{self.font_pt + 1}pt;")
                 row.addWidget(chip)
             row.addStretch(1)
             layout.addLayout(row)
 
         rows = {}
         for hour in range(24):
-            row = _HourRow(day, hour, self.font_pt)
+            row = _HourRow(day, hour, self.font_pt, dark=self.dark)
             row.double_clicked.connect(self.hour_double_clicked.emit)
             rows[hour] = row
             layout.addWidget(row)

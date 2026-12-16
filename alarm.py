@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 from db import Alarm, Event, Store
 from hotkeys import bring_to_front
 from textutil import linkify_html
+from theme import DARK, LIGHT, scaled
 
 CHECK_INTERVAL_MS = 15_000  # 15초마다 검사
 
@@ -28,17 +29,18 @@ class AlarmPopup(QDialog):
     snoozed = pyqtSignal(int, date)     # alarm_id, occurrence
 
     def __init__(self, alarm: Alarm, occurrence: date, event: Event,
-                 parent=None, font_pt: int = 11):
+                 parent=None, font_pt: int = 11, dark: bool = False):
         super().__init__(parent)
         self.alarm = alarm
         self.occurrence = occurrence
+        self.theme = DARK if dark else LIGHT
         self._handled = False
         self.setWindowTitle("알람")
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowCloseButtonHint)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(scaled(360, font_pt))
 
         layout = QVBoxLayout(self)
 
@@ -57,7 +59,7 @@ class AlarmPopup(QDialog):
         else:
             label_text = f"⏰ {alarm.alarm_time.strftime('%H:%M')} 알람"
         time_label = QLabel(label_text)
-        time_label.setStyleSheet("color:#5a6577;")
+        time_label.setStyleSheet(f"color:{self.theme.muted};")
         layout.addWidget(time_label)
 
         title = QLabel(linkify_html(event.title))
@@ -84,8 +86,11 @@ class AlarmPopup(QDialog):
             memo.setFont(memo_font)
             memo.setWordWrap(True)
             memo.setStyleSheet(
-                "background:#fff4d6; border:1px solid #e8c96a;"
-                " border-radius:8px; padding:10px;")
+                f"background:{self.theme.memo_bg};"
+                f" color:{self.theme.text};"
+                f" border:1px solid {self.theme.memo_border};"
+                f" border-radius:{scaled(8, font_pt)}px;"
+                f" padding:{scaled(10, font_pt)}px;")
             layout.addWidget(memo)
 
         buttons = QHBoxLayout()
@@ -135,10 +140,11 @@ class AlarmScheduler:
     """타이머로 주기적으로 DB를 검사해 울릴 알람을 팝업으로 띄운다."""
 
     def __init__(self, store: Store, parent=None, on_alarm=None,
-                 font_pt_provider=None):
+                 font_pt_provider=None, theme_provider=None):
         self.store = store
         self.parent = parent
         self.font_pt_provider = font_pt_provider or (lambda: 11)
+        self.theme_provider = theme_provider or (lambda: False)
         self.on_alarm = on_alarm  # 트레이 알림 등 부가 동작 콜백(event)
         self.open_popups: dict[tuple[int, date], AlarmPopup] = {}
         self.timer = QTimer(parent)
@@ -164,7 +170,8 @@ class AlarmScheduler:
 
             # 부모 창이 트레이로 숨겨져 있어도 팝업이 보이도록 부모 없이 띄운다.
             popup = AlarmPopup(alarm, occurrence, event, None,
-                               font_pt=self.font_pt_provider())
+                               font_pt=self.font_pt_provider(),
+                               dark=self.theme_provider())
             popup.confirmed.connect(self._on_confirmed)
             popup.snoozed.connect(self._on_snoozed)
             popup.finished.connect(
