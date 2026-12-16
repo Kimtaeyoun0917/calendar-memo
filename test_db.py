@@ -540,6 +540,142 @@ def test_migration():
         store.close()
 
 
+def test_autostart():
+    print("[autostart]")
+    import sys
+
+    from autostart import (build_autostart_command, is_autostart_enabled,
+                           set_autostart)
+
+    check("exe 자동 실행 명령 (공백 경로 따옴표)",
+          build_autostart_command(
+              r"C:\Users\me\My Apps\CalendarMemo.exe", frozen=True)
+          == r'"C:\Users\me\My Apps\CalendarMemo.exe" --minimized')
+    check("스크립트 실행은 pythonw로",
+          build_autostart_command(
+              r"C:\Python312\python.exe",
+              r"C:\apps\calendar-memo\main.py")
+          == r'"C:\Python312\pythonw.exe" '
+             r'"C:\apps\calendar-memo\main.py" --minimized')
+    check("이미 pythonw면 그대로",
+          build_autostart_command(
+              r"C:\Python312\pythonw.exe", r"C:\apps\main.py")
+          .startswith(r'"C:\Python312\pythonw.exe"'))
+    if sys.platform != "win32":
+        check("윈도우 아니면 자동 실행 조회 False",
+              is_autostart_enabled() is False)
+        ok, reason = set_autostart(True)
+        check("윈도우 아니면 변경 실패 사유 반환", not ok and bool(reason))
+
+
+
+def test_complex_repeat():
+    print("[complex repeat]")
+    from db import rule_occurs_on
+    start = date(2026, 12, 16)  # 수요일
+    # 매일, 3회까지
+    rule = {"freq": "daily", "interval": 1, "end_type": "count",
+            "count": 3}
+    check("매일 3회: 1일차", rule_occurs_on(rule, start, start))
+    check("매일 3회: 3일차", rule_occurs_on(
+        rule, start, start + timedelta(days=2)))
+    check("매일 3회: 4일차 없음", not rule_occurs_on(
+        rule, start, start + timedelta(days=3)))
+    # 이틀마다
+    rule = {"freq": "daily", "interval": 2, "end_type": "never"}
+    check("이틀마다: 다음날 없음", not rule_occurs_on(
+        rule, start, start + timedelta(days=1)))
+    check("이틀마다: 모레 있음", rule_occurs_on(
+        rule, start, start + timedelta(days=2)))
+    # 평일만 (2026-12-19 토, 20 일, 21 월)
+    rule = {"freq": "weekdays", "interval": 1, "end_type": "never"}
+    check("평일만: 토요일 없음",
+          not rule_occurs_on(rule, start, date(2026, 12, 19)))
+    check("평일만: 월요일 있음",
+          rule_occurs_on(rule, start, date(2026, 12, 21)))
+    # 매주 월·수
+    rule = {"freq": "weekly", "interval": 1, "weekdays": [0, 2],
+            "end_type": "never"}
+    check("매주 월수: 다음 월요일",
+          rule_occurs_on(rule, start, date(2026, 12, 21)))
+    check("매주 월수: 화요일 없음",
+          not rule_occurs_on(rule, start, date(2026, 12, 22)))
+    # 격주 수요일
+    rule = {"freq": "weekly", "interval": 2, "weekdays": [2],
+            "end_type": "never"}
+    check("격주: 다음 주 수요일 없음",
+          not rule_occurs_on(rule, start, date(2026, 12, 23)))
+    check("격주: 2주 뒤 수요일 있음",
+          rule_occurs_on(rule, start, date(2026, 12, 30)))
+    # 매월 둘째 화요일 (2027-01-12)
+    rule = {"freq": "monthly", "interval": 1, "monthly_mode": "nth",
+            "nth": 2, "weekday": 1, "end_type": "never"}
+    check("매월 둘째 화요일",
+          rule_occurs_on(rule, date(2026, 12, 8), date(2027, 1, 12)))
+    check("매월 둘째 화요일 아님",
+          not rule_occurs_on(rule, date(2026, 12, 8), date(2027, 1, 5)))
+    # 매월 마지막 금요일 (2027-01-29)
+    rule = {"freq": "monthly", "interval": 1, "monthly_mode": "nth",
+            "nth": -1, "weekday": 4, "end_type": "never"}
+    check("매월 마지막 금요일",
+          rule_occurs_on(rule, date(2026, 12, 25), date(2027, 1, 29)))
+    # until 종료
+    rule = {"freq": "daily", "interval": 1, "end_type": "until",
+            "until": "2026-12-18"}
+    check("until: 종료일 포함",
+          rule_occurs_on(rule, start, date(2026, 12, 18)))
+    check("until: 종료일 다음 없음",
+          not rule_occurs_on(rule, start, date(2026, 12, 19)))
+
+
+def test_offset_alarms_and_fields():
+    print("[offset alarms / category / location]")
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp))
+        ev = Event(id=None, title="회의", date=date.today(),
+                   start_time=time(23, 59), end_time=time(23, 59),
+                   category="업무", location="회의실",
+                   repeat_rule={"freq": "daily", "interval": 1,
+                                "end_type": "never"})
+        store.add_event(ev)
+        loaded = store.get_event(ev.id)
+        check("카테고리 저장", loaded.category == "업무")
+        check("장소 저장", loaded.location == "회의실")
+        check("반복 규칙 저장",
+              loaded.repeat_rule and loaded.repeat_rule["freq"] == "daily")
+        check("검색: 장소로 찾기",
+              any(e.id == ev.id for e in store.search_events("회의실")))
+        check("list_all_events", len(store.list_all_events()) == 1)
+
+        # 오프셋 알람: 시작 23:59, 10분 전이면 23:49에 울려야 함.
+        # created_at을 과거로 돌려 판정만 검증한다.
+        store.set_alarms(ev.id, [
+            Alarm(id=None, event_id=ev.id, alarm_time=time(23, 59),
+                  offset_minutes=10),
+            Alarm(id=None, event_id=ev.id, alarm_time=time(23, 59),
+                  offset_minutes=0),
+        ])
+        alarms = store.get_alarms(ev.id)
+        check("오프셋 알람 2개 저장", len(alarms) == 2)
+        for alarm in alarms:
+            store.conn.execute(
+                "UPDATE alarms SET created_at=? WHERE id=?",
+                ("2020-01-01T00:00:00", alarm.id))
+        store.conn.commit()
+        today = date.today()
+        due = store.due_alarms(
+            datetime.combine(today, time(23, 50)))
+        check("10분 전 알람만 울림",
+              len(due) == 1 and due[0][0].offset_minutes == 10)
+        # 기록하면 중복으로 울리지 않는다
+        store.record_fire(due[0][0].id, due[0][1],
+                          datetime.combine(today, time(23, 50)))
+        due2 = store.due_alarms(
+            datetime.combine(today, time(23, 55)))
+        check("기록 후 중복 없음", due2 == [])
+        store.close()
+
+
 if __name__ == "__main__":
     test_alarm_due_on()
     test_due_occurrence()
@@ -549,4 +685,7 @@ if __name__ == "__main__":
     test_holidays_and_links()
     test_holiday_updates()
     test_migration()
+    test_autostart()
+    test_complex_repeat()
+    test_offset_alarms_and_fields()
     print(f"\n전부 통과 ({PASS}개 검사)")

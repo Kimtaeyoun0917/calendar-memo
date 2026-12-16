@@ -1,8 +1,8 @@
-"""삼성캘린더 스타일 월간 달력 위젯."""
+"""삼성캘린더 스타일 달력 위젯 (월간/주간/일간 보기)."""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
@@ -11,22 +11,23 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from db import Event
+from db import Event, is_repeating
 from holidays import holiday_name
 
 WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"]
 SUNDAY_COLOR = "#e53935"
 SATURDAY_COLOR = "#1e6fd9"
-TODAY_COLOR = "#1e6fd9"
+TODAY_COLOR = "#2563eb"
 SELECTED_BG = "#e3eefc"
 OTHER_MONTH_COLOR = "#b0b7c3"
-MAX_LABELS = 3
+MONTH_MAX_LABELS = 3
+WEEK_MAX_LABELS = 8
 
 
 class DayCell(QFrame):
@@ -36,27 +37,60 @@ class DayCell(QFrame):
     double_clicked = pyqtSignal(date)
 
     def __init__(self, day: date, in_month: bool, font_pt: int = 10,
+                 max_labels: int = MONTH_MAX_LABELS,
+                 show_count: bool = True, weather: dict | None = None,
                  parent=None):
         super().__init__(parent)
         self.day = day
         self.in_month = in_month
         self.font_pt = font_pt
+        self.max_labels = max_labels
+        self.show_count = show_count
         self.holiday = holiday_name(day)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
-        self.setMinimumSize(86, 78)
+        self.setMinimumSize(72, 64)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 3, 4, 3)
         layout.setSpacing(2)
 
+        top = QHBoxLayout()
+        top.setSpacing(2)
         self.number = QLabel(str(day.day))
         self.number.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        size = max(26, font_pt * 2 + 8)
+        size = max(24, font_pt * 2 + 6)
         self.number.setFixedSize(size, size)
-        layout.addWidget(self.number, alignment=Qt.AlignmentFlag.AlignLeft)
+        top.addWidget(self.number)
+
+        # 날씨 (아이콘 + 최고/최저)
+        self.weather_label = QLabel("")
+        self.weather_label.setStyleSheet(
+            f"color:#5a6577; font-size:{max(9, font_pt - 1)}px;")
+        if weather:
+            icon = weather.get("icon", "")
+            tmax = weather.get("tmax")
+            tmin = weather.get("tmin")
+            text = icon
+            if tmax is not None and tmin is not None:
+                text += f" {round(tmax)}°/{round(tmin)}°"
+            self.weather_label.setText(text)
+            self.weather_label.setToolTip(weather.get("label", ""))
+        top.addWidget(self.weather_label)
+        top.addStretch(1)
+
+        # 날짜별 일정 개수 배지
+        self.count_label = QLabel("")
+        self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.count_label.setStyleSheet(
+            "background:#2563eb; color:white; border-radius:8px;"
+            f" padding:0 5px; font-size:{max(9, font_pt - 1)}px;"
+            " font-weight:bold;")
+        self.count_label.hide()
+        top.addWidget(self.count_label)
+        layout.addLayout(top)
 
         self.holiday_label = QLabel(self.holiday or "")
         self.holiday_label.setStyleSheet(
@@ -68,11 +102,8 @@ class DayCell(QFrame):
             self.holiday_label.hide()
 
         self.event_labels: list[QLabel] = []
-        for _ in range(MAX_LABELS + 1):  # 일정 3개 + "+n"
+        for _ in range(max_labels + 1):  # 일정 라벨 + "+n"
             label = QLabel("")
-            label.setStyleSheet(
-                "background:#dbeafe; color:#1e3a5f; border-radius:4px;"
-                f" padding:1px 4px; font-size:{max(10, font_pt + 1)}px;")
             label.hide()
             layout.addWidget(label)
             self.event_labels.append(label)
@@ -122,10 +153,17 @@ class DayCell(QFrame):
         for label in self.event_labels:
             label.hide()
             label.setText("")
-        for i, ev in enumerate(events[:MAX_LABELS]):
+        if self.show_count and events:
+            self.count_label.setText(str(len(events)))
+            self.count_label.show()
+        else:
+            self.count_label.hide()
+        for i, ev in enumerate(events[:self.max_labels]):
             text = ev.title
             if not ev.all_day and ev.start_time:
                 text = f"{ev.start_time.strftime('%H:%M')} {text}"
+            if is_repeating(ev):
+                text = f"🔁{text}"
             label = self.event_labels[i]
             bg = ev.color or "#dbeafe"
             label.setStyleSheet(
@@ -135,9 +173,9 @@ class DayCell(QFrame):
             label.setText(text)
             label.setToolTip(ev.title)
             label.show()
-        extra = len(events) - MAX_LABELS
+        extra = len(events) - self.max_labels
         if extra > 0:
-            label = self.event_labels[MAX_LABELS]
+            label = self.event_labels[self.max_labels]
             label.setText(f"+{extra}")
             label.setStyleSheet(
                 "background:transparent; color:#5a6577;"
@@ -153,126 +191,233 @@ class DayCell(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+class _HourRow(QFrame):
+    """일간 보기 시간 행."""
+
+    double_clicked = pyqtSignal(date, time)
+
+    def __init__(self, day: date, hour: int, font_pt: int, parent=None):
+        super().__init__(parent)
+        self.day = day
+        self.hour = hour
+        self.setStyleSheet(
+            "_HourRow { border-top:1px solid #e5e9f0; }")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(8)
+        label = QLabel(f"{hour:02d}:00")
+        label.setStyleSheet(
+            f"color:#8a94a6; font-size:{max(9, font_pt)}px;")
+        label.setFixedWidth(48)
+        layout.addWidget(label)
+        self.chips = QHBoxLayout()
+        self.chips.setSpacing(4)
+        layout.addLayout(self.chips, stretch=1)
+        self.setMinimumHeight(30)
+
+    def add_event(self, ev: Event, font_pt: int) -> None:
+        text = ev.title
+        if ev.start_time:
+            text = f"{ev.start_time.strftime('%H:%M')} {text}"
+            if ev.end_time:
+                text += f"~{ev.end_time.strftime('%H:%M')}"
+        chip = QLabel(text)
+        bg = ev.color or "#dbeafe"
+        chip.setStyleSheet(
+            f"background:{bg}; color:#1e3a5f; border-radius:6px;"
+            f" padding:3px 8px; font-size:{max(10, font_pt + 1)}px;")
+        chip.setToolTip(ev.memo or ev.title)
+        self.chips.addWidget(chip)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        self.double_clicked.emit(self.day, time(self.hour, 0))
+        super().mouseDoubleClickEvent(event)
+
+
 class CalendarWidget(QWidget):
-    """월간 달력. 날짜 클릭/더블클릭 시그널을 낸다."""
+    """월간/주간/일간 달력. 날짜 클릭/더블클릭 시그널을 낸다.
+
+    상단 제목·이전/다음/오늘 버튼은 메인 창이 담당한다.
+    """
 
     date_selected = pyqtSignal(date)
     date_double_clicked = pyqtSignal(date)
-    month_changed = pyqtSignal()
+    hour_double_clicked = pyqtSignal(date, time)
+    month_changed = pyqtSignal()   # 보이는 범위가 바뀜 (구 이름 유지)
+    range_changed = pyqtSignal()
 
     def __init__(self, font_pt: int = 10, parent=None):
         super().__init__(parent)
         self.font_pt = font_pt
-        self.current = date.today().replace(day=1)  # 보고 있는 달의 1일
+        self.view_mode = "month"          # month | week | day
+        self.current = date.today().replace(day=1)  # 월간 기준 달의 1일
+        self.anchor = date.today()        # 주간/일간 기준 날짜
         self.selected = date.today()
         self.cells: dict[date, DayCell] = {}
+        self.show_count = True
+        self.show_weather = True
+        self.weather_by_date: dict[date, dict] = {}
+        self._events_by_date: dict[date, list[Event]] = {}
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+        self.root = root
 
-        # 상단: 이전 / 연월 / 다음 / 오늘
-        header = QHBoxLayout()
-        self.prev_button = QPushButton("‹")
-        self.next_button = QPushButton("›")
-        for btn in (self.prev_button, self.next_button):
-            btn.setFixedSize(34, 34)
-            btn.setStyleSheet("font-size:18px; border:none;")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.title = QLabel("")
-        title_font = QFont()
-        title_font.setPointSize(font_pt + 6)
-        title_font.setBold(True)
-        self.title.setFont(title_font)
-        self.today_button = QPushButton("오늘")
-        header.addWidget(self.prev_button)
-        header.addWidget(self.title)
-        header.addWidget(self.next_button)
-        header.addStretch(1)
-        header.addWidget(self.today_button)
-        root.addLayout(header)
-
-        # 요일 헤더
-        grid = QGridLayout()
-        grid.setSpacing(2)
+        self.weekday_row = QHBoxLayout()
         self.weekday_labels = []
         for col, name in enumerate(WEEKDAYS):
             label = QLabel(name)
             self.weekday_labels.append(label)
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             if col == 0:
-                label.setStyleSheet(f"color:{SUNDAY_COLOR}; font-weight:bold;")
+                label.setStyleSheet(
+                    f"color:{SUNDAY_COLOR}; font-weight:bold;")
             elif col == 6:
                 label.setStyleSheet(
                     f"color:{SATURDAY_COLOR}; font-weight:bold;")
             else:
                 label.setStyleSheet("color:#5a6577; font-weight:bold;")
-            grid.addWidget(label, 0, col)
-        self.grid = grid
-        root.addLayout(grid, stretch=1)
+            self.weekday_row.addWidget(label, stretch=1)
+        root.addLayout(self.weekday_row)
 
-        self.prev_button.clicked.connect(lambda: self.move_month(-1))
-        self.next_button.clicked.connect(lambda: self.move_month(1))
-        self.today_button.clicked.connect(self.go_today)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.body, stretch=1)
 
         self._rebuild()
 
     # -- 공개 API -----------------------------------------------------------
 
+    def set_view_mode(self, mode: str) -> None:
+        if mode not in ("month", "week", "day") or mode == self.view_mode:
+            return
+        self.view_mode = mode
+        self.anchor = self.selected
+        self.current = self.selected.replace(day=1)
+        self._rebuild()
+        self._emit_range_changed()
+
     def set_font_size(self, font_pt: int) -> None:
         if font_pt == self.font_pt:
             return
         self.font_pt = font_pt
-        title_font = self.title.font()
-        title_font.setPointSize(font_pt + 6)
-        self.title.setFont(title_font)
         for label in self.weekday_labels:
             font = label.font()
             font.setPointSize(font_pt)
             label.setFont(font)
         self._rebuild()
-        self.month_changed.emit()  # 일정 라벨 다시 채우기
+        self._emit_range_changed()
+
+    def set_options(self, show_count: bool, show_weather: bool) -> None:
+        self.show_count = show_count
+        self.show_weather = show_weather
+        self._rebuild()
+        self.set_events(self._events_by_date)
+
+    def set_weather(self, weather_by_date: dict[date, dict]) -> None:
+        self.weather_by_date = weather_by_date or {}
+        self._rebuild()
+        self.set_events(self._events_by_date)
+
+    def title_text(self) -> str:
+        if self.view_mode == "month":
+            return f"{self.current.year}년 {self.current.month}월"
+        if self.view_mode == "week":
+            first, last = self.visible_range()
+            if first.month == last.month:
+                return (f"{first.year}년 {first.month}월 "
+                        f"{first.day}일 ~ {last.day}일")
+            return (f"{first.month}월 {first.day}일 ~ "
+                    f"{last.month}월 {last.day}일")
+        day = self.anchor
+        weekday = WEEKDAYS[(day.weekday() + 1) % 7]
+        return f"{day.year}년 {day.month}월 {day.day}일 ({weekday})"
 
     def visible_range(self) -> tuple[date, date]:
-        """화면에 보이는 첫날과 마지막 날 (앞뒤 달 날짜 포함)."""
-        first = self._first_cell_date()
-        return first, first + timedelta(days=41)
+        """화면에 보이는 첫날과 마지막 날."""
+        if self.view_mode == "month":
+            first = self._first_cell_date()
+            return first, first + timedelta(days=41)
+        if self.view_mode == "week":
+            first = self._week_start(self.anchor)
+            return first, first + timedelta(days=6)
+        return self.anchor, self.anchor
 
     def set_events(self, events_by_date: dict[date, list[Event]]) -> None:
+        self._events_by_date = events_by_date
+        if self.view_mode == "day":
+            self._rebuild_day_events()
+            return
         for day, cell in self.cells.items():
             cell.set_events(events_by_date.get(day, []))
 
     def refresh_holidays(self) -> None:
         """공휴일 데이터가 바뀐 뒤 날짜 칸을 다시 그린다."""
         self._rebuild()
+        self.set_events(self._events_by_date)
 
     def select(self, day: date, emit: bool = True) -> None:
-        if (day.year, day.month) != (self.current.year, self.current.month):
-            self.current = day.replace(day=1)
+        changed_range = False
+        if self.view_mode == "month":
+            if (day.year, day.month) != (self.current.year,
+                                         self.current.month):
+                self.current = day.replace(day=1)
+                changed_range = True
+        elif self.view_mode == "week":
+            if self._week_start(day) != self._week_start(self.anchor):
+                changed_range = True
+            self.anchor = day
+        else:
+            if day != self.anchor:
+                changed_range = True
+            self.anchor = day
+        self.selected = day
+        if changed_range:
             self._rebuild()
-            self.month_changed.emit()
+            self._emit_range_changed()
         for d, cell in self.cells.items():
             cell.set_selected(d == day)
-        self.selected = day
         if emit:
             self.date_selected.emit(day)
 
-    def move_month(self, delta: int) -> None:
-        year = self.current.year + (self.current.month - 1 + delta) // 12
-        month = (self.current.month - 1 + delta) % 12 + 1
-        self.current = date(year, month, 1)
-        self._rebuild()
-        self.month_changed.emit()
-        # 선택 날짜가 다른 달이면 그 달 1일로 선택을 옮긴다.
-        if (self.selected.year, self.selected.month) != (year, month):
-            self.select(self.current)
+    def move(self, delta: int) -> None:
+        """현재 보기 기준으로 이전/다음으로 이동한다."""
+        if self.view_mode == "month":
+            year = self.current.year + (
+                self.current.month - 1 + delta) // 12
+            month = (self.current.month - 1 + delta) % 12 + 1
+            self.current = date(year, month, 1)
+            self._rebuild()
+            self._emit_range_changed()
+            if (self.selected.year, self.selected.month) != (year, month):
+                self.select(self.current)
+            else:
+                self.select(self.selected)
+        elif self.view_mode == "week":
+            self.anchor = self.anchor + timedelta(weeks=delta)
+            self._rebuild()
+            self._emit_range_changed()
+            self.select(self.selected + timedelta(weeks=delta))
         else:
-            self.select(self.selected)
+            self.select(self.anchor + timedelta(days=delta))
+
+    def move_month(self, delta: int) -> None:
+        self.move(delta)
 
     def go_today(self) -> None:
         self.select(date.today())
 
     # -- 내부 ---------------------------------------------------------------
+
+    def _emit_range_changed(self) -> None:
+        self.month_changed.emit()
+        self.range_changed.emit()
+
+    @staticmethod
+    def _week_start(day: date) -> date:
+        return day - timedelta(days=(day.weekday() + 1) % 7)
 
     def _first_cell_date(self) -> date:
         # 달력 첫 칸은 그 달 1일이 속한 주의 일요일
@@ -280,28 +425,118 @@ class CalendarWidget(QWidget):
         offset = (first.weekday() + 1) % 7  # 일요일=0
         return first - timedelta(days=offset)
 
-    def _rebuild(self) -> None:
-        self.title.setText(
-            f"{self.current.year}년 {self.current.month}월")
-        # 기존 셀 제거
-        for cell in self.cells.values():
-            self.grid.removeWidget(cell)
-            cell.deleteLater()
+    def _clear_body(self) -> None:
+        while self.body_layout.count():
+            item = self.body_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
         self.cells.clear()
 
-        first = self._first_cell_date()
-        for i in range(42):  # 6주 x 7일
+    def _weather_for(self, day: date) -> dict | None:
+        if not self.show_weather:
+            return None
+        return self.weather_by_date.get(day)
+
+    def _rebuild(self) -> None:
+        self._clear_body()
+        for label in self.weekday_labels:
+            label.setVisible(self.view_mode != "day")
+        if self.view_mode == "day":
+            self._build_day()
+        elif self.view_mode == "week":
+            self._build_grid(days=7, max_labels=WEEK_MAX_LABELS)
+        else:
+            self._build_grid(days=42, max_labels=MONTH_MAX_LABELS)
+
+    def _build_grid(self, days: int, max_labels: int) -> None:
+        grid = QGridLayout()
+        grid.setSpacing(2)
+        first, _last = self.visible_range()
+        for i in range(days):
             day = first + timedelta(days=i)
-            in_month = day.month == self.current.month
-            cell = DayCell(day, in_month, self.font_pt)
+            in_month = (day.month == self.current.month
+                        if self.view_mode == "month" else True)
+            cell = DayCell(day, in_month, self.font_pt,
+                           max_labels=max_labels,
+                           show_count=self.show_count,
+                           weather=self._weather_for(day))
             cell.clicked.connect(self.select)
             cell.double_clicked.connect(self.date_double_clicked.emit)
-            self.grid.addWidget(cell, 1 + i // 7, i % 7)
+            grid.addWidget(cell, i // 7, i % 7)
             self.cells[day] = cell
         for col in range(7):
-            self.grid.setColumnStretch(col, 1)
-        for row in range(1, 7):
-            self.grid.setRowStretch(row, 1)
-        # 선택 표시 복원 (시그널 없이)
+            grid.setColumnStretch(col, 1)
+        for row in range(days // 7):
+            grid.setRowStretch(row, 1)
+        holder = QWidget()
+        holder.setLayout(grid)
+        self.body_layout.addWidget(holder)
         for d, cell in self.cells.items():
             cell.set_selected(d == self.selected)
+
+    def _build_day(self) -> None:
+        day = self.anchor
+        holiday = holiday_name(day)
+        header_parts = []
+        if holiday:
+            header_parts.append(f"🔴 {holiday}")
+        weather = self._weather_for(day)
+        if weather:
+            header_parts.append(
+                f"{weather.get('icon', '')} {weather.get('label', '')} "
+                f"{round(weather['tmax'])}°/{round(weather['tmin'])}°"
+                if weather.get("tmax") is not None else
+                f"{weather.get('icon', '')} {weather.get('label', '')}")
+        if header_parts:
+            label = QLabel("   ".join(header_parts))
+            label.setStyleSheet("color:#5a6577; padding:2px 6px;")
+            self.body_layout.addWidget(label)
+
+        self._day_scroll = QScrollArea()
+        self._day_scroll.setWidgetResizable(True)
+        self._day_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.body_layout.addWidget(self._day_scroll, stretch=1)
+        self._rebuild_day_events()
+
+    def _rebuild_day_events(self) -> None:
+        if self.view_mode != "day" or not hasattr(self, "_day_scroll"):
+            return
+        day = self.anchor
+        events = self._events_by_date.get(day, [])
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        all_day = [ev for ev in events if ev.all_day or not ev.start_time]
+        if all_day:
+            row = QHBoxLayout()
+            row.setContentsMargins(6, 4, 6, 4)
+            label = QLabel("종일")
+            label.setFixedWidth(48)
+            label.setStyleSheet("color:#8a94a6;")
+            row.addWidget(label)
+            for ev in all_day:
+                chip = QLabel(ev.title)
+                bg = ev.color or "#dbeafe"
+                chip.setStyleSheet(
+                    f"background:{bg}; color:#1e3a5f; border-radius:6px;"
+                    " padding:3px 8px;")
+                row.addWidget(chip)
+            row.addStretch(1)
+            layout.addLayout(row)
+
+        rows = {}
+        for hour in range(24):
+            row = _HourRow(day, hour, self.font_pt)
+            row.double_clicked.connect(self.hour_double_clicked.emit)
+            rows[hour] = row
+            layout.addWidget(row)
+        for ev in events:
+            if ev.all_day or not ev.start_time:
+                continue
+            rows[ev.start_time.hour].add_event(ev, self.font_pt)
+        layout.addStretch(1)
+        self._day_scroll.setWidget(container)

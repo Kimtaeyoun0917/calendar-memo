@@ -13,6 +13,7 @@ UI(PyQt6)에 의존하지 않으므로 단독으로 테스트할 수 있다.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -53,9 +54,18 @@ class Event:
     all_day: bool = False
     memo: str = ""
     color: str = ""                       # 달력 라벨 색상 (예: "#fde68a")
-    repeat_type: str = "none"             # none | weekly | monthly | yearly
+    repeat_type: str = "none"             # none | weekly | monthly | yearly (구버전)
     repeat_until: Optional[date] = None   # 반복 종료일 (없으면 무기한)
     deleted_at: Optional[datetime] = None  # 휴지통에 들어간 시각
+    category: str = ""                    # 업무/가족/개인/운동 등
+    location: str = ""                    # 장소
+    # 복잡한 반복 규칙 (있으면 repeat_type보다 우선). 형식:
+    # {"freq": "daily|weekdays|weekly|monthly|yearly", "interval": int,
+    #  "weekdays": [0..6] (월=0), "monthly_mode": "date|nth",
+    #  "nth": 1..5 또는 -1(마지막), "weekday": 0..6,
+    #  "end_type": "never|until|count", "until": "YYYY-MM-DD"|None,
+    #  "count": int|None}
+    repeat_rule: Optional[dict] = None
 
 
 @dataclass
@@ -80,6 +90,9 @@ class Alarm:
     end_date: Optional[date] = None
     enabled: bool = True
     created_at: Optional[datetime] = None
+    # None이면 alarm_time 절대 시각 알람. 숫자면 일정 시작 N분 전 알람
+    # (0=정시). 오프셋 알람은 일정 발생일마다 울린다.
+    offset_minutes: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
@@ -162,10 +175,82 @@ def due_occurrence(
 # 반복 일정 판정 (순수 함수 — 테스트 대상)
 # ---------------------------------------------------------------------------
 
+def _rule_matches(rule: dict, start: date, day: date) -> bool:
+    """종료 조건을 빼고, 반복 패턴 자체가 day와 맞는가."""
+    freq = rule.get("freq", "daily")
+    interval = max(1, int(rule.get("interval") or 1))
+    if freq == "daily":
+        return (day - start).days % interval == 0
+    if freq == "weekdays":
+        if day.weekday() >= 5:
+            return False
+        # interval은 주 단위 (격주 평일 등)
+        start_monday = start - timedelta(days=start.weekday())
+        day_monday = day - timedelta(days=day.weekday())
+        return ((day_monday - start_monday).days // 7) % interval == 0
+    if freq == "weekly":
+        weekdays = rule.get("weekdays") or [start.weekday()]
+        if day.weekday() not in weekdays:
+            return False
+        start_monday = start - timedelta(days=start.weekday())
+        day_monday = day - timedelta(days=day.weekday())
+        return ((day_monday - start_monday).days // 7) % interval == 0
+    if freq == "monthly":
+        month_diff = (day.year - start.year) * 12 + (day.month - start.month)
+        if month_diff % interval != 0:
+            return False
+        if rule.get("monthly_mode") == "nth":
+            weekday = int(rule.get("weekday", start.weekday()))
+            nth = int(rule.get("nth", 1))
+            if day.weekday() != weekday:
+                return False
+            if nth == -1:
+                # 그 달의 마지막 해당 요일인가
+                return (day + timedelta(days=7)).month != day.month
+            return (day.day - 1) // 7 + 1 == nth
+        # 날짜 기준: 31일 일정은 31일이 없는 달에는 발생하지 않는다.
+        return day.day == start.day
+    if freq == "yearly":
+        if (day.year - start.year) % interval != 0:
+            return False
+        return (day.month, day.day) == (start.month, start.day)
+    return day == start
+
+
+def rule_occurs_on(rule: dict, start: date, day: date) -> bool:
+    """복잡한 반복 규칙으로 day에 발생하는가 (종료 조건 포함)."""
+    if day < start:
+        return False
+    end_type = rule.get("end_type", "never")
+    if end_type == "until" and rule.get("until"):
+        if day > date.fromisoformat(rule["until"]):
+            return False
+    if not _rule_matches(rule, start, day):
+        return False
+    if end_type == "count" and rule.get("count"):
+        # 시작일부터 day까지 몇 번째 발생인지 센다.
+        limit = int(rule["count"])
+        seen = 0
+        cursor = start
+        # 무한 루프 방지 상한 (약 100년)
+        for _ in range(366 * 100):
+            if cursor > day:
+                break
+            if _rule_matches(rule, start, cursor):
+                seen += 1
+                if seen > limit:
+                    return False
+            cursor += timedelta(days=1)
+        return seen <= limit
+    return True
+
+
 def occurs_on(event: Event, day: date) -> bool:
     """이 일정이 해당 날짜에 발생하는가 (반복 포함)."""
     if day < event.date:
         return False
+    if event.repeat_rule:
+        return rule_occurs_on(event.repeat_rule, event.date, day)
     if event.repeat_until is not None and day > event.repeat_until:
         return False
     if event.repeat_type == "weekly":
@@ -176,6 +261,10 @@ def occurs_on(event: Event, day: date) -> bool:
     if event.repeat_type == "yearly":
         return (day.month, day.day) == (event.date.month, event.date.day)
     return day == event.date
+
+
+def is_repeating(event: Event) -> bool:
+    return bool(event.repeat_rule) or event.repeat_type != "none"
 
 
 def next_occurrence(event: Event, from_day: date) -> Optional[date]:
@@ -293,26 +382,51 @@ class Store:
             "repeat_type": "TEXT NOT NULL DEFAULT 'none'",
             "repeat_until": "TEXT",
             "deleted_at": "TEXT",
+            "category": "TEXT NOT NULL DEFAULT ''",
+            "location": "TEXT NOT NULL DEFAULT ''",
+            "repeat_rule": "TEXT",
         }
         for name, decl in additions.items():
             if name not in cols:
                 self.conn.execute(
                     f"ALTER TABLE events ADD COLUMN {name} {decl}")
+        alarm_cols = {r[1] for r in self.conn.execute(
+            "PRAGMA table_info(alarms)")}
+        if "offset_minutes" not in alarm_cols:
+            self.conn.execute(
+                "ALTER TABLE alarms ADD COLUMN offset_minutes INTEGER")
 
     def close(self) -> None:
         self.conn.close()
 
     # -- 일정 ---------------------------------------------------------------
 
+    @staticmethod
+    def _rule_json(ev: Event) -> Optional[str]:
+        if not ev.repeat_rule:
+            return None
+        return json.dumps(ev.repeat_rule, ensure_ascii=False)
+
+    @staticmethod
+    def _effective_repeat_until(ev: Event) -> Optional[date]:
+        """SQL 후보 필터용 종료일 (규칙의 until도 반영)."""
+        if ev.repeat_rule and ev.repeat_rule.get("end_type") == "until" \
+                and ev.repeat_rule.get("until"):
+            return date.fromisoformat(ev.repeat_rule["until"])
+        return ev.repeat_until
+
     def add_event(self, ev: Event) -> int:
         now = _fmt_dt(datetime.now())
         cur = self.conn.execute(
             "INSERT INTO events(title, date, start_time, end_time, all_day,"
-            " memo, color, repeat_type, repeat_until, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " memo, color, repeat_type, repeat_until, category, location,"
+            " repeat_rule, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (ev.title, _fmt_date(ev.date), _fmt_time(ev.start_time),
              _fmt_time(ev.end_time), int(ev.all_day), ev.memo, ev.color,
-             ev.repeat_type, _fmt_date(ev.repeat_until), now, now),
+             ev.repeat_type,
+             _fmt_date(self._effective_repeat_until(ev)),
+             ev.category, ev.location, self._rule_json(ev), now, now),
         )
         self.conn.commit()
         ev.id = cur.lastrowid
@@ -323,10 +437,13 @@ class Store:
         self.conn.execute(
             "UPDATE events SET title=?, date=?, start_time=?, end_time=?,"
             " all_day=?, memo=?, color=?, repeat_type=?, repeat_until=?,"
+            " category=?, location=?, repeat_rule=?,"
             " updated_at=? WHERE id=?",
             (ev.title, _fmt_date(ev.date), _fmt_time(ev.start_time),
              _fmt_time(ev.end_time), int(ev.all_day), ev.memo, ev.color,
-             ev.repeat_type, _fmt_date(ev.repeat_until),
+             ev.repeat_type,
+             _fmt_date(self._effective_repeat_until(ev)),
+             ev.category, ev.location, self._rule_json(ev),
              _fmt_dt(datetime.now()), ev.id),
         )
         self.conn.commit()
@@ -379,11 +496,22 @@ class Store:
         like = "%" + query.replace("\\", "\\\\").replace(
             "%", "\\%").replace("_", "\\_") + "%"
         sql = ("SELECT * FROM events WHERE (title LIKE ? ESCAPE '\\'"
-               " OR memo LIKE ? ESCAPE '\\')")
+               " OR memo LIKE ? ESCAPE '\\'"
+               " OR location LIKE ? ESCAPE '\\'"
+               " OR category LIKE ? ESCAPE '\\')")
         if not include_trash:
             sql += " AND deleted_at IS NULL"
         sql += " ORDER BY date DESC, id DESC"
-        rows = self.conn.execute(sql, (like, like)).fetchall()
+        rows = self.conn.execute(sql, (like, like, like, like)).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def list_all_events(self, include_trash: bool = False) -> list[Event]:
+        """모든 일정 원본 (반복 확장 없이, ICS 내보내기용)."""
+        sql = "SELECT * FROM events"
+        if not include_trash:
+            sql += " WHERE deleted_at IS NULL"
+        sql += " ORDER BY date, id"
+        rows = self.conn.execute(sql).fetchall()
         return [self._row_to_event(r) for r in rows]
 
     def get_event(self, event_id: int) -> Optional[Event]:
@@ -395,8 +523,9 @@ class Store:
         """기간 안에 발생할 수 있는 일정 (휴지통 제외, 반복 포함)."""
         rows = self.conn.execute(
             "SELECT * FROM events WHERE deleted_at IS NULL AND date <= ?"
-            " AND (repeat_type = 'none' AND date >= ?"
-            "      OR repeat_type != 'none'"
+            " AND ((repeat_type = 'none' AND repeat_rule IS NULL)"
+            "        AND date >= ?"
+            "      OR (repeat_type != 'none' OR repeat_rule IS NOT NULL)"
             "         AND (repeat_until IS NULL OR repeat_until >= ?))",
             (_fmt_date(last), _fmt_date(first), _fmt_date(first))).fetchall()
         return [self._row_to_event(r) for r in rows]
@@ -448,6 +577,13 @@ class Store:
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> Event:
+        keys = row.keys()
+        rule = None
+        if "repeat_rule" in keys and row["repeat_rule"]:
+            try:
+                rule = json.loads(row["repeat_rule"])
+            except (ValueError, TypeError):
+                rule = None
         return Event(
             id=row["id"],
             title=row["title"],
@@ -460,6 +596,9 @@ class Store:
             repeat_type=row["repeat_type"] or "none",
             repeat_until=_parse_date(row["repeat_until"]),
             deleted_at=_parse_dt(row["deleted_at"]),
+            category=(row["category"] or "") if "category" in keys else "",
+            location=(row["location"] or "") if "location" in keys else "",
+            repeat_rule=rule,
         )
 
     # -- 첨부파일 -------------------------------------------------------------
@@ -549,6 +688,34 @@ class Store:
         alarm.created_at = now
         return alarm.id
 
+    def set_alarms(self, event_id: int, alarms: list[Alarm]) -> None:
+        """일정의 알람 전체를 교체한다 (오프셋 알람 여러 개 포함).
+
+        기존 발생 기록은 지워 새 설정 기준으로 다시 판정한다.
+        created_at은 지금으로 찍어 과거 occurrence가 갑자기 울리지 않게 한다.
+        """
+        now = datetime.now()
+        self.conn.execute("DELETE FROM alarms WHERE event_id=?", (event_id,))
+        for alarm in alarms:
+            cur = self.conn.execute(
+                "INSERT INTO alarms(event_id, alarm_time, repeat_type,"
+                " start_date, end_date, enabled, created_at, offset_minutes)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (event_id, _fmt_time(alarm.alarm_time), alarm.repeat_type,
+                 _fmt_date(alarm.start_date), _fmt_date(alarm.end_date),
+                 int(alarm.enabled), _fmt_dt(now), alarm.offset_minutes),
+            )
+            alarm.id = cur.lastrowid
+            alarm.event_id = event_id
+            alarm.created_at = now
+        self.conn.commit()
+
+    def get_alarms(self, event_id: int) -> list[Alarm]:
+        rows = self.conn.execute(
+            "SELECT * FROM alarms WHERE event_id=? ORDER BY id",
+            (event_id,)).fetchall()
+        return [self._row_to_alarm(r) for r in rows]
+
     def get_alarm(self, event_id: int) -> Optional[Alarm]:
         row = self.conn.execute(
             "SELECT * FROM alarms WHERE event_id=? ORDER BY id LIMIT 1",
@@ -578,6 +745,8 @@ class Store:
             end_date=_parse_date(row["end_date"]),
             enabled=bool(row["enabled"]),
             created_at=_parse_dt(row["created_at"]),
+            offset_minutes=(row["offset_minutes"]
+                            if "offset_minutes" in row.keys() else None),
         )
 
     # -- 알람 발생 기록 -------------------------------------------------------
@@ -633,12 +802,91 @@ class Store:
         )
         self.conn.commit()
 
+    def _offset_due(self, alarm: Alarm, now: datetime) -> Optional[date]:
+        """오프셋 알람(일정 시작 N분 전)이 지금 울려야 하면 발생일 반환."""
+        event = self.get_event(alarm.event_id)
+        if event is None or event.deleted_at is not None:
+            return None
+        fires = {f.occurrence_date: f
+                 for f in self.list_fires(alarm.id)}
+        # 스누즈 재알림 (날짜가 바뀌어도 유효)
+        for fire in fires.values():
+            if (fire.snooze_until is not None
+                    and fire.snooze_until <= now
+                    and not fire.acknowledged):
+                return fire.occurrence_date
+        start_t = event.start_time or time(9, 0)
+        # 오프셋이 자정을 넘길 수 있어 오늘~모레 발생일까지 본다.
+        for delta in range(0, 3):
+            occ_day = now.date() + timedelta(days=delta)
+            if not occurs_on(event, occ_day):
+                continue
+            if occ_day in fires:
+                continue
+            fire_dt = datetime.combine(occ_day, start_t) - timedelta(
+                minutes=alarm.offset_minutes or 0)
+            if fire_dt > now:
+                continue
+            # 오늘 울릴 것만 (어제 놓친 오프셋 알람을 뒤늦게 울리지 않음)
+            if fire_dt.date() != now.date():
+                continue
+            # 알람을 만든 뒤의 발생만 (만들자마자 과거 오프셋이 울리는 것 방지)
+            if alarm.created_at is not None and fire_dt < alarm.created_at:
+                continue
+            return occ_day
+        return None
+
     def due_alarms(self, now: Optional[datetime] = None) -> list[tuple[Alarm, date]]:
         """지금 울려야 하는 (알람, occurrence 날짜) 목록."""
         now = now or datetime.now()
         result = []
         for alarm in self.list_alarms():
-            occurrence = due_occurrence(alarm, now, self.list_fires(alarm.id))
+            if alarm.offset_minutes is not None:
+                occurrence = self._offset_due(alarm, now)
+            else:
+                occurrence = due_occurrence(
+                    alarm, now, self.list_fires(alarm.id))
             if occurrence is not None:
                 result.append((alarm, occurrence))
         return result
+
+
+def event_to_dict(ev: Event) -> dict:
+    """공유 HTML·ICS 내보내기용 dict로 변환한다."""
+    return {
+        "id": ev.id,
+        "title": ev.title,
+        "date": ev.date.isoformat(),
+        "start_time": _fmt_time(ev.start_time),
+        "end_time": _fmt_time(ev.end_time),
+        "all_day": ev.all_day,
+        "memo": ev.memo,
+        "location": ev.location,
+        "category": ev.category,
+        "color": ev.color,
+        "repeat_rule": ev.repeat_rule,
+    }
+
+
+def event_from_dict(data: dict) -> Event:
+    """ICS 가져오기 등 dict에서 Event를 만든다."""
+    day = data.get("date")
+    if isinstance(day, str):
+        day = date.fromisoformat(day)
+    return Event(
+        id=None,
+        title=str(data.get("title") or "(제목 없음)"),
+        date=day or date.today(),
+        start_time=_parse_time(data.get("start_time"))
+        if isinstance(data.get("start_time"), str)
+        else data.get("start_time"),
+        end_time=_parse_time(data.get("end_time"))
+        if isinstance(data.get("end_time"), str)
+        else data.get("end_time"),
+        all_day=bool(data.get("all_day")),
+        memo=str(data.get("memo") or ""),
+        location=str(data.get("location") or ""),
+        category=str(data.get("category") or ""),
+        color=str(data.get("color") or ""),
+        repeat_rule=data.get("repeat_rule"),
+    )
