@@ -923,6 +923,8 @@ def event_to_dict(ev: Event) -> dict:
         "category": ev.category,
         "color": ev.color,
         "repeat_rule": ev.repeat_rule,
+        "repeat_type": ev.repeat_type,
+        "repeat_until": _fmt_date(ev.repeat_until),
     }
 
 
@@ -946,5 +948,12 @@ def event_from_dict(data: dict) -> Event:
         location=str(data.get("location") or ""),
         category=str(data.get("category") or ""),
         color=str(data.get("color") or ""),
-        repeat_rule=data.get("repeat_rule"),
+        repeat_rule=data.get("repeat_rule")
+        if isinstance(data.get("repeat_rule"), dict) else None,
+        repeat_type=str(data.get("repeat_type") or "none")
+        if str(data.get("repeat_type") or "none")
+        in ("none", "weekly", "monthly", "yearly") else "none",
+        repeat_until=_parse_date(data.get("repeat_until"))
+        if isinstance(data.get("repeat_until"), str)
+        else data.get("repeat_until"),
     )
