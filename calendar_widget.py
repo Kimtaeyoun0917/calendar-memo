@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import date, time, timedelta
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import QMimeData, QPoint, Qt, pyqtSignal
+from PyQt6.QtGui import QDrag, QFont
 from PyQt6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -26,11 +26,119 @@ MONTH_MAX_LABELS = 3
 WEEK_MAX_LABELS = 8
 
 
+EVENT_MIME = "application/x-calendarmemo-event"
+
+
+def event_mime_text(event_id: int, occurrence: date) -> str:
+    return f"{event_id}:{occurrence.isoformat()}"
+
+
+def parse_event_mime(text: str):
+    """드래그 mime 텍스트를 (일정 id, 발생일)로 되돌린다."""
+    try:
+        raw_id, raw_day = str(text).strip().split(":", 1)
+        return int(raw_id), date.fromisoformat(raw_day)
+    except (ValueError, AttributeError):
+        return None
+
+
+class EventLabel(QLabel):
+    """달력 칸 안 일정 라벨. 클릭=상세 팝업, 우클릭=메뉴,
+    드래그=다른 날짜로 이동. 날짜 칸 클릭과 구분된다."""
+
+    clicked = pyqtSignal(int, date)
+    double_clicked = pyqtSignal(int, date)
+    context_requested = pyqtSignal(int, date, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.event_id = None
+        self.occurrence = None
+        self._press_pos = None
+        self._dragged = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_event(self, event_id, occurrence) -> None:
+        self.event_id = event_id
+        self.occurrence = occurrence
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if self.event_id is None:
+            super().mousePressEvent(event)
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self.context_requested.emit(
+                self.event_id, self.occurrence, event.globalPos())
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.pos()
+            self._dragged = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if (self.event_id is not None and self._press_pos is not None
+                and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.pos() - self._press_pos).manhattanLength()
+                >= 8):
+            self._dragged = True
+            mime = QMimeData()
+            text = event_mime_text(self.event_id, self.occurrence)
+            mime.setData(EVENT_MIME, text.encode("utf-8"))
+            mime.setText(text)
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            pixmap = self.grab()
+            if not pixmap.isNull():
+                drag.setPixmap(pixmap)
+                drag.setHotSpot(QPoint(pixmap.width() // 2,
+                                       pixmap.height() // 2))
+            drag.exec(Qt.DropAction.MoveAction)
+            self._press_pos = None
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if (self.event_id is not None
+                and event.button() == Qt.MouseButton.LeftButton):
+            was_drag = self._dragged
+            self._press_pos = None
+            self._dragged = False
+            event.accept()
+            if not was_drag:
+                self.clicked.emit(self.event_id, self.occurrence)
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        if self.event_id is not None:
+            self.double_clicked.emit(self.event_id, self.occurrence)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):  # noqa: N802
+        if self.event_id is not None:
+            self.context_requested.emit(
+                self.event_id, self.occurrence, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
+
+
 class DayCell(QFrame):
     """달력의 날짜 한 칸."""
 
     clicked = pyqtSignal(date)
     double_clicked = pyqtSignal(date)
+    event_clicked = pyqtSignal(int, date)
+    event_double_clicked = pyqtSignal(int, date)
+    event_context_requested = pyqtSignal(int, date, object)
+    # (일정 id, 발생일, 대상 날짜, 대상 시간 or None)
+    event_dropped = pyqtSignal(int, date, date, object)
 
     def __init__(self, day: date, in_month: bool, font_pt: int = 10,
                  max_labels: int = MONTH_MAX_LABELS,
@@ -49,6 +157,8 @@ class DayCell(QFrame):
                            QSizePolicy.Policy.Expanding)
         self.setMinimumSize(scaled(54, font_pt), scaled(70, font_pt))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAcceptDrops(True)
+        self._drop_highlight = False
 
         layout = QVBoxLayout(self)
         m = scaled(4, font_pt)
@@ -117,12 +227,18 @@ class DayCell(QFrame):
         self._events: list[Event] = []
         self._label_capacity = max_labels + 1
         self.event_labels: list[QLabel] = []
-        for _ in range(max_labels + 1):  # 일정 라벨 + "+n"
-            label = QLabel("")
+        for i in range(max_labels + 1):  # 일정 라벨 + "+n"
+            label = EventLabel() if i < max_labels else QLabel("")
             # 숨긴 라벨이 레이아웃 공간을 차지하면 칸이 압축돼
             # 라벨끼리 겹치므로, 보일 때만 높이를 준다.
             label.setFixedHeight(0)
             label.hide()
+            if isinstance(label, EventLabel):
+                label.clicked.connect(self.event_clicked.emit)
+                label.double_clicked.connect(
+                    self.event_double_clicked.emit)
+                label.context_requested.connect(
+                    self.event_context_requested.emit)
             layout.addWidget(label)
             self.event_labels.append(label)
         layout.addStretch(1)
@@ -133,7 +249,11 @@ class DayCell(QFrame):
 
     def _apply_cell_style(self) -> None:
         """칸 배경·테두리. 전월·익월은 음영 배경으로 구분한다."""
-        if self._selected:
+        if getattr(self, "_drop_highlight", False):
+            bg = self.theme.selected_bg
+            border = self.theme.accent
+            width = 3
+        elif self._selected:
             bg = self.theme.selected_bg
             border = self.theme.accent
             width = 2
@@ -225,6 +345,8 @@ class DayCell(QFrame):
             label.hide()
             label.setFixedHeight(0)
             label.setText("")
+            if isinstance(label, EventLabel):
+                label.set_event(None, None)
         capacity = self._capacity()
         self._label_capacity = capacity
         if capacity <= 0 or not events:
@@ -253,6 +375,7 @@ class DayCell(QFrame):
                 f" {scaled(4, self.font_pt)}px;"
                 f" font-size:{self.font_pt}pt; font-weight:bold;")
             label.setText(text)
+            label.set_event(ev.id, self.day)
             label.setToolTip(ev.title)
             label.setFixedHeight(scaled(16, self.font_pt))
             label.show()
@@ -270,18 +393,65 @@ class DayCell(QFrame):
             label.show()
 
     def mousePressEvent(self, event):  # noqa: N802 (Qt 이름)
-        self.clicked.emit(self.day)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.day)
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event):  # noqa: N802
-        self.double_clicked.emit(self.day)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.day)
         super().mouseDoubleClickEvent(event)
+
+    def set_drop_highlight(self, on: bool) -> None:
+        if on != self._drop_highlight:
+            self._drop_highlight = on
+            self._apply_cell_style()
+
+    @staticmethod
+    def _drag_payload(event):
+        mime = event.mimeData()
+        if mime.hasFormat(EVENT_MIME):
+            return parse_event_mime(
+                bytes(mime.data(EVENT_MIME)).decode("utf-8", "replace"))
+        return None
+
+    def dragEnterEvent(self, event):  # noqa: N802
+        if self._drag_payload(event) is not None:
+            event.acceptProposedAction()
+            self.set_drop_highlight(True)
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):  # noqa: N802
+        if self._drag_payload(event) is not None:
+            event.acceptProposedAction()
+            self.set_drop_highlight(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):  # noqa: N802
+        self.set_drop_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):  # noqa: N802
+        self.set_drop_highlight(False)
+        payload = self._drag_payload(event)
+        if payload is None:
+            event.ignore()
+            return
+        event_id, occurrence = payload
+        event.acceptProposedAction()
+        self.event_dropped.emit(event_id, occurrence, self.day, None)
 
 
 class _HourRow(QFrame):
     """일간 보기 시간 행."""
 
     double_clicked = pyqtSignal(date, time)
+    event_clicked = pyqtSignal(int, date)
+    event_double_clicked = pyqtSignal(int, date)
+    event_context_requested = pyqtSignal(int, date, object)
+    event_dropped = pyqtSignal(int, date, date, object)
 
     def __init__(self, day: date, hour: int, font_pt: int,
                  dark: bool = False, parent=None):
@@ -300,6 +470,7 @@ class _HourRow(QFrame):
             f"color:{self.theme.muted}; font-size:{font_pt}pt;")
         label.setFixedWidth(scaled(48, font_pt))
         layout.addWidget(label)
+        self.setAcceptDrops(True)
         self.chips = QHBoxLayout()
         self.chips.setSpacing(4)
         layout.addLayout(self.chips, stretch=1)
@@ -311,7 +482,12 @@ class _HourRow(QFrame):
             text = f"{ev.start_time.strftime('%H:%M')} {text}"
             if ev.end_time:
                 text += f"~{ev.end_time.strftime('%H:%M')}"
-        chip = QLabel(text)
+        chip = EventLabel()
+        chip.setText(text)
+        chip.set_event(ev.id, self.day)
+        chip.clicked.connect(self.event_clicked.emit)
+        chip.double_clicked.connect(self.event_double_clicked.emit)
+        chip.context_requested.connect(self.event_context_requested.emit)
         bg, fg, _accent = event_colors(ev.color, self.theme.dark,
                                        strong=True)
         chip.setStyleSheet(
@@ -326,6 +502,25 @@ class _HourRow(QFrame):
         self.double_clicked.emit(self.day, time(self.hour, 0))
         super().mouseDoubleClickEvent(event)
 
+    def dragEnterEvent(self, event):  # noqa: N802
+        if DayCell._drag_payload(event) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):  # noqa: N802
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):  # noqa: N802
+        payload = DayCell._drag_payload(event)
+        if payload is None:
+            event.ignore()
+            return
+        event_id, occurrence = payload
+        event.acceptProposedAction()
+        self.event_dropped.emit(
+            event_id, occurrence, self.day, time(self.hour, 0))
+
 
 class CalendarWidget(QWidget):
     """월간/주간/일간 달력. 날짜 클릭/더블클릭 시그널을 낸다.
@@ -338,6 +533,10 @@ class CalendarWidget(QWidget):
     hour_double_clicked = pyqtSignal(date, time)
     month_changed = pyqtSignal()   # 보이는 범위가 바뀜 (구 이름 유지)
     range_changed = pyqtSignal()
+    event_clicked = pyqtSignal(int, date)
+    event_double_clicked = pyqtSignal(int, date)
+    event_context_requested = pyqtSignal(int, date, object)
+    event_dropped = pyqtSignal(int, date, date, object)
 
     def __init__(self, font_pt: int = 10, dark: bool = False,
                  parent=None):
@@ -574,6 +773,12 @@ class CalendarWidget(QWidget):
                            dark=self.dark)
             cell.clicked.connect(self.select)
             cell.double_clicked.connect(self.date_double_clicked.emit)
+            cell.event_clicked.connect(self.event_clicked.emit)
+            cell.event_double_clicked.connect(
+                self.event_double_clicked.emit)
+            cell.event_context_requested.connect(
+                self.event_context_requested.emit)
+            cell.event_dropped.connect(self.event_dropped.emit)
             grid.addWidget(cell, i // 7, i % 7)
             self.cells[day] = cell
         for col in range(7):
@@ -633,7 +838,14 @@ class CalendarWidget(QWidget):
             label.setStyleSheet(f"color:{theme.muted};")
             row.addWidget(label)
             for ev in all_day:
-                chip = QLabel(ev.title)
+                chip = EventLabel()
+                chip.setText(ev.title)
+                chip.set_event(ev.id, day)
+                chip.clicked.connect(self.event_clicked.emit)
+                chip.double_clicked.connect(
+                    self.event_double_clicked.emit)
+                chip.context_requested.connect(
+                    self.event_context_requested.emit)
                 bg, fg, _accent = event_colors(ev.color, self.dark,
                                                strong=True)
                 chip.setStyleSheet(
@@ -651,6 +863,12 @@ class CalendarWidget(QWidget):
         for hour in range(24):
             row = _HourRow(day, hour, self.font_pt, dark=self.dark)
             row.double_clicked.connect(self.hour_double_clicked.emit)
+            row.event_clicked.connect(self.event_clicked.emit)
+            row.event_double_clicked.connect(
+                self.event_double_clicked.emit)
+            row.event_context_requested.connect(
+                self.event_context_requested.emit)
+            row.event_dropped.connect(self.event_dropped.emit)
             rows[hour] = row
             layout.addWidget(row)
         for ev in events:

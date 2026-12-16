@@ -51,10 +51,16 @@ class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None,
                  holiday_last_updated=None,
                  holiday_update_callback=None,
-                 current_data_dir=""):
+                 current_data_dir="",
+                 backup_callback=None,
+                 restore_callback=None,
+                 full_backup_callback=None):
         super().__init__(parent)
         self.settings = settings
         self.holiday_update_callback = holiday_update_callback
+        self.backup_callback = backup_callback
+        self.restore_callback = restore_callback
+        self.full_backup_callback = full_backup_callback
         self.setWindowTitle("설정")
         self.setMinimumSize(520, 560)
 
@@ -286,6 +292,35 @@ class SettingsDialog(QDialog):
             "적용되며, 기존 데이터는 자동으로 옮겨지지 않으니 "
             "백업 zip을 풀어 옮기거나 폴더를 직접 복사하세요. "
             "여러 PC에서 동시에 켜 두면 DB가 깨질 수 있습니다."))
+        form.addRow(QLabel("<b>백업·복원</b>"))
+        backup_row = QHBoxLayout()
+        self.backup_btn = QPushButton("데이터 백업 (zip)")
+        self.backup_btn.setEnabled(self.backup_callback is not None)
+        if self.backup_callback is not None:
+            self.backup_btn.clicked.connect(
+                lambda: self.backup_callback())
+        backup_row.addWidget(self.backup_btn)
+        self.restore_btn = QPushButton("백업에서 복원")
+        self.restore_btn.setEnabled(self.restore_callback is not None)
+        if self.restore_callback is not None:
+            self.restore_btn.clicked.connect(
+                lambda: self.restore_callback())
+        backup_row.addWidget(self.restore_btn)
+        form.addRow("", backup_row)
+        self.full_backup_btn = QPushButton(
+            "통째로 백업 (설치 exe 만들기)")
+        self.full_backup_btn.setEnabled(
+            self.full_backup_callback is not None)
+        if self.full_backup_callback is not None:
+            self.full_backup_btn.clicked.connect(
+                lambda: self.full_backup_callback())
+        form.addRow("", self.full_backup_btn)
+        form.addRow("", _hint(
+            "데이터 백업은 일정·첨부파일·설정·공휴일 캐시를 zip 하나로 "
+            "저장합니다. 복원하면 현재 데이터는 자동 백업본으로 남고 "
+            "프로그램이 다시 시작됩니다. 통째로 백업은 프로그램까지 "
+            "설치 exe 하나로 묶어, 다른 컴퓨터에서 실행하면 자동 "
+            "설치되면서 데이터까지 복원됩니다."))
         form.addRow(QLabel("<b>PC·모바일 연동</b>"))
         form.addRow("", _hint(
             "옵션 메뉴에서 ICS 파일 내보내기/가져오기를 할 수 있습니다. "
@@ -533,4 +568,113 @@ class SearchDialog(QDialog):
         if event_id is None:
             return
         self.chosen_event_id = event_id
+        self.accept()
+
+
+class EventDetailDialog(QDialog):
+    """일정 상세 팝업: 제목·날짜/시간·메모·첨부 썸네일·링크.
+
+    버튼을 누르면 ``action`` 에 edit/delete/share/duplicate 가 담기고
+    대화상자가 닫힌다. 처리는 메인 창이 한다.
+    """
+
+    def __init__(self, event, occurrence, attachments, attachment_path,
+                 alarms_enabled: bool = False, parent=None):
+        super().__init__(parent)
+        self.event = event
+        self.occurrence = occurrence
+        self.action = None
+        self.setWindowTitle("일정 상세")
+        self.setMinimumWidth(420)
+
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices, QPixmap
+        from db import is_repeating
+        from textutil import linkify_html
+
+        layout = QVBoxLayout(self)
+        title = QLabel(event.title)
+        title.setWordWrap(True)
+        font = title.font()
+        font.setPointSize(font.pointSize() + 6)
+        font.setBold(True)
+        title.setFont(font)
+        self.title_label = title
+        layout.addWidget(title)
+
+        weekdays = ["월", "화", "수", "목", "금", "토", "일"]
+        when = (f"{occurrence.year}년 {occurrence.month}월 "
+                f"{occurrence.day}일 ({weekdays[occurrence.weekday()]})")
+        if event.all_day or not event.start_time:
+            when += " · 종일"
+        else:
+            when += f" · {event.start_time.strftime('%H:%M')}"
+            if event.end_time:
+                when += f" ~ {event.end_time.strftime('%H:%M')}"
+        if is_repeating(event):
+            when += " · 🔁 반복 일정"
+        if alarms_enabled:
+            when += " · ⏰ 알람 켜짐"
+        self.when_label = QLabel(when)
+        layout.addWidget(self.when_label)
+
+        meta = " · ".join(p for p in (event.category, event.location)
+                          if p)
+        if meta:
+            layout.addWidget(QLabel(meta))
+
+        if event.memo:
+            memo = QLabel(linkify_html(event.memo))
+            memo.setWordWrap(True)
+            memo.setTextFormat(Qt.TextFormat.RichText)
+            memo.setOpenExternalLinks(True)
+            memo.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextBrowserInteraction)
+            self.memo_label = memo
+            layout.addWidget(memo)
+
+        self.attachment_buttons = []
+        if attachments:
+            layout.addWidget(QLabel(f"첨부파일 {len(attachments)}개"))
+            for att in attachments:
+                path = attachment_path(att)
+                row = QHBoxLayout()
+                if att.is_image and path.is_file():
+                    thumb = QLabel()
+                    pixmap = QPixmap(str(path))
+                    if not pixmap.isNull():
+                        thumb.setPixmap(pixmap.scaled(
+                            96, 96,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation))
+                    row.addWidget(thumb)
+                open_btn = QPushButton(f"📎 {att.filename}")
+                open_btn.setToolTip("클릭하면 파일이 열립니다")
+                open_btn.clicked.connect(
+                    lambda _c=False, p=path: QDesktopServices.openUrl(
+                        QUrl.fromLocalFile(str(p))))
+                self.attachment_buttons.append(open_btn)
+                row.addWidget(open_btn, stretch=1)
+                layout.addLayout(row)
+
+        buttons = QHBoxLayout()
+        self.edit_btn = QPushButton("수정")
+        self.duplicate_btn = QPushButton("복제")
+        self.share_btn = QPushButton("공유")
+        self.delete_btn = QPushButton("삭제")
+        close_btn = QPushButton("닫기")
+        for btn, action in ((self.edit_btn, "edit"),
+                            (self.duplicate_btn, "duplicate"),
+                            (self.share_btn, "share"),
+                            (self.delete_btn, "delete")):
+            btn.clicked.connect(
+                lambda _c=False, a=action: self._choose(a))
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        close_btn.clicked.connect(self.reject)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    def _choose(self, action: str) -> None:
+        self.action = action
         self.accept()
