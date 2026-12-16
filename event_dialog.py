@@ -1227,7 +1227,11 @@ class EventDialog(QDialog):
         data = self._current_event_dict()
         if data is None:
             return
-        html, warnings = build_share_html(data, self._share_attachments())
+        alarms = self._build_alarms(date.fromisoformat(data["date"]))
+        if alarms is None:
+            return
+        html, warnings = build_share_html(
+            data, self._share_attachments(), alarms)
         safe_title = "".join(
             c for c in data["title"] if c not in '\\/:*?"<>|').strip()
         default = f"{safe_title or '일정'}.html"
@@ -1284,8 +1288,8 @@ class EventDialog(QDialog):
                     "반복 종료일이 일정 날짜보다 빠릅니다.")
                 return
 
-        # 일정 충돌 감지
-        if self._opt("opt_conflict_warn", True) and not all_day:
+        # 같은 시간대 일정 알림 (차단하지 않고 한 번 알린 뒤 허용)
+        if self._opt("opt_conflict_warn", True):
             same_day = self.store.events_on(day)
             conflicts = find_conflicts(
                 same_day, day, start, end,
@@ -1295,8 +1299,9 @@ class EventDialog(QDialog):
                     f"· {c.start_time.strftime('%H:%M') if c.start_time else ''}"
                     f" {c.title}" for c in conflicts)
                 answer = QMessageBox.question(
-                    self, "일정 충돌",
-                    f"같은 시간대에 다른 일정이 있습니다.\n{lines}\n\n"
+                    self, "같은 시간대 일정 알림",
+                    f"이 시간에 이미 다른 일정이 있습니다.\n{lines}\n\n"
+                    "같은 시간에 다른 일정도 추가할 수 있습니다. "
                     "그래도 저장할까요?")
                 if answer != QMessageBox.StandardButton.Yes:
                     return

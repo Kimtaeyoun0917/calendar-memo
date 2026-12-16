@@ -387,6 +387,49 @@ def main():
     win._share_event_html(attached_id)
     check("공유 HTML 생성", share_path.exists()
           and "첨부 있는 일정" in share_path.read_text(encoding="utf-8"))
+    share_doc = share_path.read_text(encoding="utf-8")
+    check("공유 첨부 개별 다운로드 버튼",
+          'download="메모.txt"' in share_doc)
+    check("공유 앱 추가 안내", "CalendarMemo 앱에 추가하기" in share_doc)
+
+    # 같은 시간대 일정이 있어도 알림 후 추가 허용 (가져오기 경로)
+    question_titles = []
+    orig_question = QMessageBox.question
+    QMessageBox.question = staticmethod(
+        lambda parent, title, *a, **k: (
+            question_titles.append(title),
+            QMessageBox.StandardButton.Yes)[1])
+    try:
+        before_import = len(store.list_all_events())
+        imported_ok = win._import_share_file(str(share_path))
+        app.processEvents()
+    finally:
+        QMessageBox.question = orig_question
+    check("공유 파일 가져오기 성공", imported_ok is True)
+    check("같은 시간대 알림 후 추가 허용",
+          "같은 시간대 일정 알림" in question_titles
+          and len(store.list_all_events()) == before_import + 1)
+    imported = [ev for ev in store.list_all_events()
+                if ev.title == "첨부 있는 일정"
+                and ev.id != attached_id]
+    check("가져온 일정 첨부 복원",
+          bool(imported)
+          and len(store.list_attachments(imported[-1].id)) == 1
+          and store.list_attachments(imported[-1].id)[0].filename
+          == "메모.txt")
+
+    # 공유 파일을 앱 창에 드래그&드롭해 가져오기
+    drop_mime = QMimeData()
+    drop_mime.setUrls([QUrl.fromLocalFile(str(share_path))])
+    share_drop = QDropEvent(
+        win.rect().center().toPointF(),
+        Qt.DropAction.CopyAction, drop_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    before_drop = len(store.list_all_events())
+    win.dropEvent(share_drop)
+    app.processEvents()
+    check("공유 파일 드롭 가져오기",
+          len(store.list_all_events()) == before_drop + 1)
 
     ics_path = tmp / "export.ics"
     QFileDialog.getSaveFileName = staticmethod(

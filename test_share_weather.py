@@ -13,8 +13,10 @@ from unittest import mock
 
 import share
 import weather
-from share import (build_share_html, build_share_text, events_to_ics,
-                   parse_ics, repeat_rule_to_rrule, rrule_to_repeat_rule)
+from share import (build_share_html, build_share_payload,
+                   build_share_text, events_to_ics, parse_ics,
+                   parse_share_payload, payload_to_json,
+                   repeat_rule_to_rrule, rrule_to_repeat_rule)
 from weather import (fetch_forecast, geocode, get_weather, load_weather_cache,
                      parse_forecast, save_weather_cache, weather_label)
 
@@ -156,6 +158,61 @@ def test_share_html():
 
         document, warnings = build_share_html(make_event(), [])
         check("첨부 없음도 정상", warnings == [] and "치과 예약" in document)
+
+
+def test_share_import_roundtrip():
+    print("[공유 첨부 다운로드 / 앱 가져오기 왕복]")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        md_path = tmp_path / "회의록.md"
+        md_path.write_text("# 회의록\n내용", encoding="utf-8")
+        img_path = tmp_path / "사진.png"
+        img_path.write_bytes(_PNG_1X1)
+        event = make_event(repeat_rule=make_rule(weekdays=[2]))
+        alarms = [{"alarm_time": "10:00", "repeat_type": "once",
+                   "start_date": "2026-12-16", "end_date": None,
+                   "enabled": True, "offset_minutes": 0}]
+        document, warnings = build_share_html(event, [
+            {"filename": "회의록.md", "path": md_path, "is_image": False},
+            {"filename": "사진.png", "path": img_path, "is_image": True},
+        ], alarms)
+        check("공유 경고 없음", warnings == [])
+        check("MD 파일 개별 다운로드 (원래 파일명 유지)",
+              'download="회의록.md"' in document
+              and "⬇ 다운로드" in document)
+        check("이미지 미리보기와 다운로드 버튼 분리",
+              "<img " in document
+              and 'download="사진.png"' in document
+              and "사진.png 다운로드" in document)
+        check("앱에 추가 안내·버튼", "CalendarMemo 앱에 추가하기" in document
+              and "cmemo-download" in document)
+
+        payload = parse_share_payload(document)
+        check("공유 HTML에서 일정 데이터 복원",
+              payload["event"]["title"] == "치과 예약"
+              and payload["event"]["repeat_rule"]["weekdays"] == [2])
+        check("알람 복원", payload["alarms"][0]["offset_minutes"] == 0)
+        atts = {a["filename"]: a for a in payload["attachments"]}
+        check("첨부 내용 동일성 (MD)",
+              base64.b64decode(atts["회의록.md"]["data_base64"])
+              == md_path.read_bytes())
+        check("첨부 내용 동일성 (이미지)",
+              base64.b64decode(atts["사진.png"]["data_base64"])
+              == _PNG_1X1)
+
+        payload2, _ = build_share_payload(event, [
+            {"filename": "회의록.md", "path": md_path, "is_image": False},
+        ], alarms)
+        imported = parse_share_payload(payload_to_json(payload2))
+        check("가져오기 파일(.cmemo) 왕복",
+              imported["event"]["title"] == "치과 예약"
+              and len(imported["attachments"]) == 1)
+        try:
+            parse_share_payload("<html>그냥 웹페이지</html>")
+            raised = False
+        except ValueError:
+            raised = True
+        check("공유 파일이 아니면 거부", raised)
 
 
 # ---------------------------------------------------------------------------
@@ -437,6 +494,7 @@ def test_weather_cache():
 def main():
     test_share_text()
     test_share_html()
+    test_share_import_roundtrip()
     test_rrule_roundtrip()
     test_ics_roundtrip()
     test_parse_ics_external()

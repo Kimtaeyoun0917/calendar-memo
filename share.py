@@ -31,7 +31,9 @@ UI(PyQt6)에 의존하지 않는 순수 파이썬(표준 라이브러리만) 모
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
+import json
 import mimetypes
 import re
 import uuid
@@ -273,6 +275,23 @@ figcaption { font-size: 13px; color: #6b7280; margin-top: 6px; }
   color: #1d4ed8; text-decoration: none; word-break: break-all; }
 .file:hover { background: #eff6ff; }
 .file .size { color: #6b7280; font-size: 13px; }
+.file-row { display: flex; align-items: center; gap: 12px;
+  padding: 12px 16px; margin-bottom: 8px; border: 1px solid #e5e7eb;
+  border-radius: 12px; background: #f9fafb; }
+.file-row .name { flex: 1; word-break: break-all; font-weight: 600; }
+.file-row .size { color: #6b7280; font-size: 13px; font-weight: 400; }
+.download { display: inline-block; padding: 7px 14px; border-radius: 999px;
+  background: #2563eb; color: #ffffff !important; text-decoration: none;
+  font-size: 14px; font-weight: 700; white-space: nowrap; border: 0;
+  cursor: pointer; }
+.download:hover { background: #1d4ed8; }
+figure .download { margin-top: 8px; }
+.attach-note { font-size: 13px; color: #92400e; background: #fffbeb;
+  border: 1px solid #fde68a; border-radius: 10px; padding: 10px 12px; }
+.app-import { margin-top: 24px; padding: 18px; border-radius: 14px;
+  background: #eff6ff; border: 1px solid #bfdbfe; }
+.app-import h2 { font-size: 16px; margin: 0 0 8px; color: #1e3a8a; }
+.app-import p { margin: 0 0 12px; font-size: 14px; color: #374151; }
 .warnings { margin-top: 20px; padding: 12px 16px; border-radius: 12px;
   background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
   font-size: 14px; }
@@ -283,21 +302,51 @@ a { color: #1d4ed8; }
 """.strip()
 
 
-def build_share_html(event: dict,
-                     attachments: list[dict]) -> tuple[str, list[str]]:
-    """자체 완결 HTML 한 파일과 경고 목록을 반환한다.
+SHARE_FORMAT = "calendarmemo-share"
+SHARE_VERSION = 1
+# 이보다 큰 첨부는 공유 페이지에서 브라우저 다운로드 주의 문구를 띄운다
+LARGE_ATTACHMENT_BYTES = 5 * 1024 * 1024
 
-    첨부 이미지는 <img>로, 일반 파일은 다운로드 링크로 base64 임베드한다.
-    파일이 없거나 읽기 실패하면 경고에 넣고 계속 진행한다.
-    전체 임베드 용량(base64 인코딩 후)이 MAX_TOTAL_EMBED_BYTES(10MB)를
-    넘으면 경고하고, 단일 파일이 MAX_SINGLE_FILE_BYTES(25MB)를 넘으면
-    그 파일은 임베드를 생략하고 경고한다.
+
+def _alarm_to_dict(alarm) -> dict | None:
+    """알람 dict/객체를 공유용 dict로 정규화한다."""
+    if alarm is None:
+        return None
+    get = (lambda k: alarm.get(k)) if isinstance(alarm, dict) \
+        else (lambda k: getattr(alarm, k, None))
+    alarm_time = _parse_time(get("alarm_time"))
+    if alarm_time is None:
+        return None
+    start = _parse_date(get("start_date"))
+    end = _parse_date(get("end_date"))
+    offset = get("offset_minutes")
+    try:
+        offset = None if offset is None else int(offset)
+    except (TypeError, ValueError):
+        offset = None
+    return {
+        "alarm_time": _fmt_time(alarm_time),
+        "repeat_type": str(get("repeat_type") or "once"),
+        "start_date": start.isoformat() if start else None,
+        "end_date": end.isoformat() if end else None,
+        "enabled": bool(get("enabled")) if get("enabled") is not None
+        else True,
+        "offset_minutes": offset,
+    }
+
+
+def build_share_payload(event: dict, attachments: list[dict],
+                        alarms: list | None = None,
+                        ) -> tuple[dict, list[str]]:
+    """앱 가져오기용 일정 데이터(JSON 직렬화 가능)와 경고를 반환한다.
+
+    첨부파일은 base64로 포함한다. 파일이 없거나 너무 크면 경고에 넣고
+    그 파일만 제외한다. 전체 임베드 용량이 제한을 넘으면 경고한다.
     """
     fields = _event_fields(event)
     warnings: list[str] = []
-
-    attachment_html: list[str] = []
-    total_embedded = 0  # base64 인코딩 후 바이트 수 합계
+    payload_attachments: list[dict] = []
+    total_embedded = 0
     for item in attachments or []:
         item = item or {}
         path = item.get("path")
@@ -306,58 +355,206 @@ def build_share_html(event: dict,
         is_image = item.get("is_image")
         if is_image is None:
             is_image = Path(filename).suffix.lower() in _IMAGE_EXTENSIONS
-
         if not path:
-            warnings.append(f"첨부 파일 경로가 없어 포함하지 못했습니다: {filename}")
-            continue
-        file_path = Path(path)
-        try:
-            size = file_path.stat().st_size
-        except OSError:
-            warnings.append(f"첨부 파일을 찾을 수 없어 포함하지 못했습니다: {filename}")
-            continue
-        if size > MAX_SINGLE_FILE_BYTES:
+            # 이미 base64 데이터를 가진 항목(가져오기 파일 재공유 등)도 허용
+            encoded = item.get("data_base64")
+            if not encoded:
+                warnings.append(
+                    f"첨부 파일 경로가 없어 포함하지 못했습니다: {filename}")
+                continue
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError):
+                warnings.append(
+                    f"첨부 파일 데이터를 읽을 수 없어 포함하지 "
+                    f"못했습니다: {filename}")
+                continue
+        else:
+            file_path = Path(path)
+            try:
+                size = file_path.stat().st_size
+            except OSError:
+                warnings.append(
+                    f"첨부 파일을 찾을 수 없어 포함하지 못했습니다: "
+                    f"{filename}")
+                continue
+            if size > MAX_SINGLE_FILE_BYTES:
+                warnings.append(
+                    f"첨부 파일이 너무 커서({_fmt_size(size)}, "
+                    f"제한 {_fmt_size(MAX_SINGLE_FILE_BYTES)}) "
+                    f"포함하지 못했습니다: {filename}")
+                continue
+            try:
+                data = file_path.read_bytes()
+            except OSError:
+                warnings.append(
+                    f"첨부 파일을 읽을 수 없어 포함하지 못했습니다: "
+                    f"{filename}")
+                continue
+            encoded = base64.b64encode(data).decode("ascii")
+        if len(data) > MAX_SINGLE_FILE_BYTES:
             warnings.append(
-                f"첨부 파일이 너무 커서({_fmt_size(size)}, "
+                f"첨부 파일이 너무 커서({_fmt_size(len(data))}, "
                 f"제한 {_fmt_size(MAX_SINGLE_FILE_BYTES)}) "
                 f"포함하지 못했습니다: {filename}")
             continue
-        try:
-            data = file_path.read_bytes()
-        except OSError:
-            warnings.append(f"첨부 파일을 읽을 수 없어 포함하지 못했습니다: {filename}")
-            continue
-
-        mime = (mimetypes.guess_type(filename)[0]
-                or mimetypes.guess_type(file_path.name)[0]
-                or ("image/png" if is_image else "application/octet-stream"))
-        encoded = base64.b64encode(data).decode("ascii")
         total_embedded += len(encoded)
-        data_uri = f"data:{mime};base64,{encoded}"
-        safe_name = html.escape(filename)
-        if is_image:
-            attachment_html.append(
-                f'<figure><img src="{data_uri}" alt="{html.escape(filename, quote=True)}">'
-                f"<figcaption>{safe_name} ({_fmt_size(len(data))})</figcaption>"
-                f"</figure>")
-        else:
-            attachment_html.append(
-                f'<a class="file" href="{data_uri}" '
-                f'download="{html.escape(filename, quote=True)}">'
-                f'📎 {safe_name} <span class="size">({_fmt_size(len(data))})</span></a>')
-
+        mime = (mimetypes.guess_type(filename)[0]
+                or ("image/png" if is_image
+                    else "application/octet-stream"))
+        payload_attachments.append({
+            "filename": filename,
+            "is_image": bool(is_image),
+            "mime": mime,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "data_base64": encoded,
+        })
     if total_embedded > MAX_TOTAL_EMBED_BYTES:
         warnings.append(
             f"전체 첨부 임베드 용량이 {_fmt_size(total_embedded)}로 "
             f"{_fmt_size(MAX_TOTAL_EMBED_BYTES)}를 넘습니다. "
             f"파일이 커서 전송이 어려울 수 있습니다.")
 
+    event_dict = {
+        "title": fields["title"],
+        "date": fields["date"].isoformat() if fields["date"] else None,
+        "start_time": (_fmt_time(fields["start_time"])
+                       if fields["start_time"] else None),
+        "end_time": (_fmt_time(fields["end_time"])
+                     if fields["end_time"] else None),
+        "all_day": fields["all_day"],
+        "memo": fields["memo"],
+        "location": fields["location"],
+        "category": fields["category"],
+        "color": fields["color"],
+        "repeat_rule": fields["repeat_rule"],
+        # 구버전 반복 표현도 잃지 않게 함께 싣는다
+        "repeat_type": str((event or {}).get("repeat_type") or "none"),
+        "repeat_until": (str((event or {}).get("repeat_until"))
+                         if (event or {}).get("repeat_until") else None),
+    }
+    payload = {
+        "format": SHARE_FORMAT,
+        "version": SHARE_VERSION,
+        "event": event_dict,
+        "alarms": [a for a in (_alarm_to_dict(x) for x in alarms or [])
+                   if a is not None],
+        "attachments": payload_attachments,
+    }
+    return payload, warnings
+
+
+def payload_to_json(payload: dict) -> str:
+    """가져오기용 파일(.cmemo) 내용을 만든다."""
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _validate_payload(payload) -> dict:
+    if not isinstance(payload, dict) \
+            or payload.get("format") != SHARE_FORMAT:
+        raise ValueError(
+            "CalendarMemo 공유 파일이 아닙니다. "
+            "공유 HTML 또는 가져오기 파일(.cmemo)을 선택하세요.")
+    try:
+        version = int(payload.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version < 1 or version > SHARE_VERSION:
+        raise ValueError(
+            f"지원하지 않는 공유 파일 버전입니다: {payload.get('version')}")
+    event = payload.get("event")
+    if not isinstance(event, dict) or _parse_date(event.get("date")) is None:
+        raise ValueError("공유 파일에 일정 날짜가 없습니다.")
+    if not isinstance(payload.get("attachments") or [], list) \
+            or not isinstance(payload.get("alarms") or [], list):
+        raise ValueError("공유 파일 형식이 올바르지 않습니다.")
+    return payload
+
+
+_PAYLOAD_SCRIPT_RE = re.compile(
+    r'<script[^>]*id="calendarmemo-share"[^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL)
+
+
+def parse_share_payload(data) -> dict:
+    """공유 HTML 또는 가져오기 파일(.cmemo/JSON)에서 일정 데이터를 읽는다.
+
+    형식이 맞지 않으면 ValueError를 던진다.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        text = bytes(data).decode("utf-8-sig", errors="replace")
+    else:
+        text = str(data or "")
+    text = text.strip()
+    if not text:
+        raise ValueError("빈 파일입니다.")
+    # 1) 가져오기용 JSON 파일 그대로
+    try:
+        return _validate_payload(json.loads(text))
+    except (ValueError, TypeError):
+        pass
+    # 2) 공유 HTML 안에 심어 둔 JSON
+    match = _PAYLOAD_SCRIPT_RE.search(text)
+    if match:
+        try:
+            return _validate_payload(json.loads(match.group(1).strip()))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"공유 HTML 안의 일정 데이터를 읽지 못했습니다: {exc}"
+            ) from exc
+    raise ValueError(
+        "CalendarMemo 공유 파일이 아닙니다. "
+        "공유 HTML 또는 가져오기 파일(.cmemo)을 선택하세요.")
+
+
+def build_share_html(event: dict, attachments: list[dict],
+                     alarms: list | None = None,
+                     ) -> tuple[str, list[str]]:
+    """자체 완결 HTML 한 파일과 경고 목록을 반환한다.
+
+    첨부 이미지는 미리보기와 다운로드 버튼을 따로 보여주고, 일반 파일은
+    원래 파일명·확장자 그대로 개별 다운로드할 수 있게 한다.
+    일정 데이터(JSON, 첨부 base64 포함)도 파일 안에 심어 두어,
+    받는 사람이 CalendarMemo 앱에 그대로 추가할 수 있다.
+    """
+    fields = _event_fields(event)
+    payload, warnings = build_share_payload(event, attachments, alarms)
+
+    attachment_html: list[str] = []
+    has_large = False
+    for item in payload["attachments"]:
+        filename = item["filename"]
+        data_uri = f"data:{item['mime']};base64,{item['data_base64']}"
+        safe_name = html.escape(filename)
+        download_attr = html.escape(filename, quote=True)
+        size_label = _fmt_size(item["size"])
+        if item["size"] > LARGE_ATTACHMENT_BYTES:
+            has_large = True
+        if item["is_image"]:
+            attachment_html.append(
+                f'<figure><img src="{data_uri}" '
+                f'alt="{download_attr}">'
+                f"<figcaption>{safe_name} ({size_label})</figcaption>"
+                f'<a class="download" href="{data_uri}" '
+                f'download="{download_attr}">⬇ {safe_name} 다운로드</a>'
+                f"</figure>")
+        else:
+            attachment_html.append(
+                f'<div class="file-row">'
+                f'<span class="name">📎 {safe_name} '
+                f'<span class="size">({size_label})</span></span>'
+                f'<a class="download" href="{data_uri}" '
+                f'download="{download_attr}">⬇ 다운로드</a></div>')
+
     title = fields["title"] or "(제목 없음)"
     accent = fields["color"] if _COLOR_RE.match(fields["color"]) else "#4f46e5"
 
     rows: list[str] = []
     if fields["date"] is not None:
-        rows.append(f"<dt>날짜</dt><dd>{html.escape(_fmt_date_ko(fields['date']))}</dd>")
+        rows.append(
+            f"<dt>날짜</dt><dd>"
+            f"{html.escape(_fmt_date_ko(fields['date']))}</dd>")
     rows.append(f"<dt>시간</dt><dd>{html.escape(_time_label(fields))}</dd>")
     repeat = _repeat_label(fields["repeat_rule"])
     if repeat:
@@ -365,26 +562,59 @@ def build_share_html(event: dict,
     if fields["location"].strip():
         rows.append(
             f"<dt>장소</dt><dd>{_linkify_html(fields['location'].strip())}</dd>")
+    alarm_labels = []
+    for alarm in payload["alarms"]:
+        if not alarm["enabled"]:
+            continue
+        if alarm["offset_minutes"] is not None:
+            offset = alarm["offset_minutes"]
+            alarm_labels.append(
+                "시작 정시" if offset == 0 else f"시작 {offset}분 전")
+        else:
+            alarm_labels.append(alarm["alarm_time"])
+    if alarm_labels:
+        rows.append(
+            f"<dt>알람</dt><dd>{html.escape(', '.join(alarm_labels))}</dd>")
 
     chip = ""
     if fields["category"].strip():
-        chip = f'<span class="chip">{html.escape(fields["category"].strip())}</span>'
+        chip = (f'<span class="chip">'
+                f'{html.escape(fields["category"].strip())}</span>')
 
     memo_html = ""
     if fields["memo"].strip():
         memo_html = (f'<section class="memo"><h2>메모</h2>'
-                     f"<div>{_linkify_html(fields['memo'].strip())}</div></section>")
+                     f"<div>{_linkify_html(fields['memo'].strip())}</div>"
+                     f"</section>")
 
     attachments_html = ""
     if attachment_html:
-        attachments_html = ('<section class="attachments"><h2>첨부파일</h2>'
-                            + "".join(attachment_html) + "</section>")
+        note = ""
+        if has_large:
+            note = ('<p class="attach-note">큰 첨부파일이 있습니다. '
+                    '브라우저에서 다운로드가 느리거나 실패할 수 있으니, '
+                    '안 되면 파일을 컴퓨터로 옮겨 열어 보세요.</p>')
+        attachments_html = (
+            '<section class="attachments"><h2>첨부파일</h2>'
+            "<p>파일마다 다운로드 버튼을 누르면 원래 파일명 그대로 "
+            "저장됩니다.</p>"
+            + "".join(attachment_html) + note + "</section>")
 
     warnings_html = ""
     if warnings:
         items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
         warnings_html = (f'<section class="warnings">'
-                         f"일부 첨부파일을 포함하지 못했습니다.<ul>{items}</ul></section>")
+                         f"일부 첨부파일을 포함하지 못했습니다."
+                         f"<ul>{items}</ul></section>")
+
+    # 앱 가져오기용 데이터. </script> 등으로 깨지지 않게 <, >, &를
+    # JSON 유니코드 이스케이프로 바꿔 심는다.
+    payload_json = (json.dumps(payload, ensure_ascii=False)
+                    .replace("<", "\\u003c")
+                    .replace(">", "\\u003e")
+                    .replace("&", "\\u0026"))
+    import_name = "".join(
+        c for c in title if c not in '\\/:*?"<>|').strip() or "일정"
 
     document = f"""<!DOCTYPE html>
 <html lang="ko">
@@ -407,14 +637,42 @@ def build_share_html(event: dict,
 </dl>
 {memo_html}
 {attachments_html}
+<section class="app-import">
+<h2>📅 CalendarMemo 앱에 추가하기</h2>
+<p>CalendarMemo를 쓰는 분은 아래 버튼으로 가져오기 파일을 받은 뒤,
+앱에서 <b>옵션 → 공유 파일 가져오기</b>로 열거나 이 HTML 파일을
+앱 창에 <b>드래그&드롭</b>하면 일정·메모·첨부·알람·반복까지
+그대로 추가됩니다.</p>
+<button class="download" id="cmemo-download" type="button">
+⬇ 앱 가져오기 파일 받기</button>
+</section>
 {warnings_html}
 </div>
 </main>
 <footer>달력 메모(CalendarMemo)에서 공유한 일정입니다.</footer>
+<script type="application/json" id="calendarmemo-share">
+{payload_json}
+</script>
+<script>
+document.getElementById("cmemo-download").addEventListener("click",
+  function () {{
+    var raw = document.getElementById("calendarmemo-share").textContent;
+    var data = JSON.stringify(JSON.parse(raw), null, 2);
+    var blob = new Blob([data], {{type: "application/json"}});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = {json.dumps(import_name + ".cmemo", ensure_ascii=False)};
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {{ URL.revokeObjectURL(a.href); }}, 4000);
+  }});
+</script>
 </body>
 </html>
 """
     return document, warnings
+
 
 
 # ---------------------------------------------------------------------------
