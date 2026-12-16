@@ -135,13 +135,8 @@ class MainWindow(QMainWindow):
         self.resize(980, 860)
         self.setStyleSheet("QMainWindow { background: white; }")
 
-        central = QWidget()
-        root = QVBoxLayout(central)
-        root.setContentsMargins(16, 10, 16, 10)
-        root.setSpacing(8)
-        root.addLayout(self._build_top_bar())
-        root.addLayout(self._build_title_row())
-
+        # 달력을 먼저 만든다. 제목/하단 바가 버튼 연결 시
+        # self.calendar를 즉시 참조하므로 순서가 바뀌면 안 된다.
         self.calendar = CalendarWidget(font_pt=self.font_pt)
         self.calendar.set_options(
             show_count=self.settings.value(
@@ -151,7 +146,13 @@ class MainWindow(QMainWindow):
         view_mode = self.settings.value("view_mode", "month", type=str)
         if view_mode in ("month", "week", "day"):
             self.calendar.set_view_mode(view_mode)
-            self._sync_view_buttons()
+
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 10, 16, 10)
+        root.setSpacing(8)
+        root.addLayout(self._build_top_bar())
+        root.addLayout(self._build_title_row())
         root.addWidget(self.calendar, stretch=3)
 
         divider = QFrame()
@@ -305,6 +306,8 @@ class MainWindow(QMainWindow):
         return row
 
     def _sync_view_buttons(self) -> None:
+        if not hasattr(self, "view_buttons"):
+            return
         mode = getattr(self.calendar, "view_mode", "month") \
             if hasattr(self, "calendar") else \
             self.settings.value("view_mode", "month", type=str)
