@@ -33,10 +33,12 @@ def check(name, condition):
 
 # 기준일: 2026-12-16 수요일
 TODAY = date(2026, 12, 16)
+NOW = datetime(2026, 12, 16, 14, 23, 45)  # 시간 없으면 14:23 사용
+CURRENT = time(14, 23)
 
 
 def parsed(text):
-    return parse_natural(text, today=TODAY)
+    return parse_natural(text, today=TODAY, now=NOW)
 
 
 def expect(name, text, day, start, end, title, all_day=False):
@@ -57,8 +59,8 @@ def test_parse_natural():
            date(2026, 12, 17), time(9, 30), None, "회의")
     expect("다음주+부터~까지", "다음주 월요일 오전 10시부터 11시까지 업무 보고",
            date(2026, 12, 21), time(10, 0), time(11, 0), "업무 보고")
-    expect("오늘 종일", "오늘 장보기",
-           TODAY, None, None, "장보기", all_day=True)
+    expect("오늘 시간 없으면 현재 시각", "오늘 장보기",
+           TODAY, CURRENT, None, "장보기")
     expect("모레+저녁", "모레 저녁 7시 가족 식사",
            date(2026, 12, 18), time(19, 0), None, "가족 식사")
     expect("글피+콜론 시간", "글피 15:30 치과",
@@ -66,21 +68,21 @@ def test_parse_natural():
     expect("금욜+오후 시 반", "금욜 오후 3시 반 회의",
            date(2026, 12, 18), time(15, 30), None, "회의")
     expect("다음 주 금요일", "다음 주 금요일 회의",
-           date(2026, 12, 25), None, None, "회의", all_day=True)
+           date(2026, 12, 25), CURRENT, None, "회의")
     expect("이번주 토요일", "이번주 토요일 수영",
-           date(2026, 12, 19), None, None, "수영", all_day=True)
+           date(2026, 12, 19), CURRENT, None, "수영")
     expect("이번주 월요일은 지난 월요일", "이번주 월요일 회의",
-           date(2026, 12, 14), None, None, "회의", all_day=True)
+           date(2026, 12, 14), CURRENT, None, "회의")
     expect("다다음주 월요일", "다다음주 월요일 회의",
-           date(2026, 12, 28), None, None, "회의", all_day=True)
+           date(2026, 12, 28), CURRENT, None, "회의")
     expect("N월 N일 (지난 날짜는 내년)", "3월 5일 회의",
-           date(2027, 3, 5), None, None, "회의", all_day=True)
+           date(2027, 3, 5), CURRENT, None, "회의")
     expect("N월N일 붙여쓰기", "12월25일 가족 모임",
-           date(2026, 12, 25), None, None, "가족 모임", all_day=True)
+           date(2026, 12, 25), CURRENT, None, "가족 모임")
     expect("M/D", "12/25 가족 모임",
-           date(2026, 12, 25), None, None, "가족 모임", all_day=True)
+           date(2026, 12, 25), CURRENT, None, "가족 모임")
     expect("M/D 내년으로 넘김", "1/5 업무 시작",
-           date(2027, 1, 5), None, None, "업무 시작", all_day=True)
+           date(2027, 1, 5), CURRENT, None, "업무 시작")
     expect("ISO 날짜+오전", "2027-01-05 오전 9시 업무",
            date(2027, 1, 5), time(9, 0), None, "업무")
     expect("소요시간 1시간", "내일 오후 3시 1시간 회의",
@@ -100,11 +102,11 @@ def test_parse_natural():
     expect("제목이 앞에", "병원 금요일 오후 3시",
            date(2026, 12, 18), time(15, 0), None, "병원")
     expect("내일모레는 모레", "내일모레 회의",
-           date(2026, 12, 18), None, None, "회의", all_day=True)
+           date(2026, 12, 18), CURRENT, None, "회의")
     expect("오늘 요일은 오늘", "수요일 회의",
-           TODAY, None, None, "회의", all_day=True)
+           TODAY, CURRENT, None, "회의")
     expect("내일 요일", "목요일 회의",
-           date(2026, 12, 17), None, None, "회의", all_day=True)
+           date(2026, 12, 17), CURRENT, None, "회의")
     expect("정오", "정오 점심 약속",
            TODAY, time(12, 0), None, "점심 약속")
     expect("자정", "자정 점검",
@@ -113,8 +115,12 @@ def test_parse_natural():
            TODAY, time(15, 30), None, "보고")
     expect("조사 떼기", "금요일에 오후 3시에 병원",
            date(2026, 12, 18), time(15, 0), None, "병원")
-    expect("날짜·시간 없으면 오늘 종일", "장보기",
-           TODAY, None, None, "장보기", all_day=True)
+    expect("날짜·시간 없으면 오늘 현재 시각", "장보기",
+           TODAY, CURRENT, None, "장보기")
+    expect("날짜만 있으면 그날 현재 시각", "금요일 병원",
+           date(2026, 12, 18), CURRENT, None, "병원")
+    expect("소요시간만 있으면 현재 시각부터", "내일 1시간 회의",
+           date(2026, 12, 17), CURRENT, time(15, 23), "회의")
     check("빈 제목이면 None", parsed("내일 오후 3시") is None)
     check("요일만 있으면 None", parsed("금요일") is None)
     check("빈 문자열이면 None", parsed("") is None)

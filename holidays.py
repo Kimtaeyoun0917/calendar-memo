@@ -466,7 +466,7 @@ def update_holiday_cache(
     )
     try:
         write_holiday_cache(path, cache)
-    except OSError as exc:
+    except Exception as exc:
         return HolidayUpdateResult(
             success=False,
             years=year_list,

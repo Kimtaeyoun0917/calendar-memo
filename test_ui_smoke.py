@@ -21,7 +21,7 @@ os.environ["XDG_CONFIG_HOME"] = str(_SMOKE_TMP / "config")
 
 try:
     from PyQt6.QtCore import QMimeData, QSettings, Qt, QUrl
-    from PyQt6.QtGui import QDropEvent
+    from PyQt6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
     from PyQt6.QtWidgets import (
         QApplication,
         QFileDialog,
@@ -52,7 +52,8 @@ def find_button(root, text):
 
 def main():
     tmp = _SMOKE_TMP
-    app = QApplication(sys.argv)
+    from main import SafeApplication
+    app = SafeApplication(sys.argv)
     # QSettings를 임시 폴더로 격리 (실제 설정 오염 방지)
     QSettings.setDefaultFormat(QSettings.Format.IniFormat)
     QSettings.setPath(QSettings.Format.IniFormat,
@@ -65,6 +66,7 @@ def main():
     from db import Alarm, Event, Store
     from event_dialog import EventDialog
     from extra_dialogs import SearchDialog, SettingsDialog, TrashDialog
+    import main as main_module
     from main import GripSplitterHandle, MainWindow
     from time_picker import TimePicker
 
@@ -192,6 +194,69 @@ def main():
     check("첨부파일 DB 반영",
           len(store.list_attachments(attached_id)) == 1)
 
+    # 실제 Qt 드래그 이벤트를 첨부 목록 뷰포트에 보낸다.
+    # (DragMove를 거부하면 목록 위에서 Drop이 오지 않는 버그 방지)
+    drag_dlg = EventDialog(store, today, parent=win,
+                           settings=win.settings)
+    drag_dlg.show()
+    app.processEvents()
+    drag_files = []
+    for name in ("문서.pdf", "자료.docx", "압축.zip", "그림.png"):
+        path = tmp / name
+        path.write_bytes(b"test")
+        drag_files.append(path)
+    drag_mime = QMimeData()
+    drag_mime.setUrls([QUrl.fromLocalFile(str(path))
+                       for path in drag_files])
+    viewport = drag_dlg.attachment_list.viewport()
+    center = viewport.rect().center()
+    enter = QDragEnterEvent(
+        center, Qt.DropAction.CopyAction, drag_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, enter)
+    check("첨부 영역 DragEnter 수락·강조", enter.isAccepted()
+          and "dashed" in drag_dlg.attachment_list.styleSheet())
+    move = QDragMoveEvent(
+        center, Qt.DropAction.CopyAction, drag_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, move)
+    check("첨부 영역 DragMove 수락", move.isAccepted())
+    real_drop = QDropEvent(
+        center.toPointF(), Qt.DropAction.CopyAction, drag_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, real_drop)
+    check("첨부 영역 실제 Drop·여러 형식 동시 첨부",
+          real_drop.isAccepted()
+          and [item.display_name
+               for item in drag_dlg.pending_attachments]
+          == [path.name for path in drag_files]
+          and drag_dlg.attachment_list.styleSheet() == "")
+    folder = tmp / "첨부폴더"
+    folder.mkdir(exist_ok=True)
+    mixed_mime = QMimeData()
+    mixed_mime.setUrls([
+        QUrl.fromLocalFile(str(folder)),
+        QUrl.fromLocalFile(str(attach_src)),
+    ])
+    mixed_enter = QDragEnterEvent(
+        center, Qt.DropAction.CopyAction, mixed_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, mixed_enter)
+    mixed_move = QDragMoveEvent(
+        center, Qt.DropAction.CopyAction, mixed_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, mixed_move)
+    mixed_drop = QDropEvent(
+        center.toPointF(), Qt.DropAction.CopyAction, mixed_mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    app.sendEvent(viewport, mixed_drop)
+    app.processEvents()
+    check("폴더+파일 드롭: 파일만 첨부·폴더 안내",
+          len(drag_dlg.pending_attachments) == 5
+          and drag_dlg._folder_drop_notice.isVisible())
+    drag_dlg._folder_drop_notice.close()
+    drag_dlg.close()
+
     print("[시간 피커]")
     picker = TimePicker(time(9, 0))
     picker.show()
@@ -229,8 +294,26 @@ def main():
     finally:
         EventDialog.exec = orig_event_exec
     tomorrow_events = store.events_on(today + timedelta(days=1))
-    check("자연어 일정 등록됨",
-          any("병원" in ev.title for ev in tomorrow_events))
+    check("자연어 일정 등록됨·날짜/시간 제목에서 제거",
+          any(ev.title == "병원" and ev.start_time == time(15, 0)
+              and not ev.all_day for ev in tomorrow_events))
+    EventDialog.exec = event_exec_fill("")
+    try:
+        win.natural_edit.setText("금요일 병원")
+        win._natural_add()
+        win.natural_edit.setText("장보기")
+        win._natural_add()
+        app.processEvents()
+    finally:
+        EventDialog.exec = orig_event_exec
+    friday = today + timedelta(days=(4 - today.weekday()) % 7)
+    check("자연어 날짜만 있으면 그날 현재 시각",
+          any(ev.title == "병원" and ev.start_time is not None
+              and not ev.all_day
+              for ev in store.events_on(friday)))
+    check("자연어 날짜·시간 없으면 오늘 현재 시각",
+          any(ev.title == "장보기" and ev.start_time is not None
+              and not ev.all_day for ev in store.events_on(today)))
 
     print("[검색 창]")
     orig_search_exec = SearchDialog.exec
@@ -903,6 +986,119 @@ def main():
     check("좁은 창에서 1단", win._grid_columns == 1)
     win.resize(980, 860)
     app.processEvents()
+
+    print("[장시간 실행 안정성·예외 생존]")
+    import time as _time
+
+    def wait_until(predicate, timeout=3.0):
+        deadline = _time.time() + timeout
+        while _time.time() < deadline:
+            app.processEvents()
+            if predicate():
+                return True
+            _time.sleep(0.01)
+        app.processEvents()
+        return predicate()
+
+    crash_log = store.data_dir / "crash.log"
+    # 1) Qt 타이머 슬롯 예외가 앱을 abort시키지 않는다.
+    from PyQt6.QtCore import QTimer as _QTimer
+    def _boom():
+        raise RuntimeError("스모크 타이머 예외")
+    _QTimer.singleShot(0, _boom)
+    check("Qt 슬롯 예외 후 앱 생존·crash.log 기록",
+          wait_until(lambda: crash_log.exists()
+                     and "스모크 타이머 예외" in crash_log.read_text(
+                         encoding="utf-8", errors="replace"))
+          and win.isVisible())
+
+    # 2) 알람 DB 조회 실패는 다음 검사까지만 건너뛴다.
+    _orig_due = store.due_alarms
+    store.due_alarms = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("스모크 DB 잠금"))
+    try:
+        win.scheduler.check()
+    finally:
+        store.due_alarms = _orig_due
+    check("알람 조회 예외 후 스케줄러 생존", win.isVisible())
+
+    # 3) 깨진 날씨 결과/조회 실패가 상태를 묶지 않는다.
+    win._on_weather_done({"days": {"bad": {"code": "x"},
+                                   "2026-12-16": "깨짐"},
+                           "city": "대전", "coords": ("x", None)})
+    check("깨진 날씨 결과 무시·앱 생존", win.isVisible())
+    _orig_weather = main_module.get_weather
+    main_module.get_weather = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("스모크 날씨 실패"))
+    try:
+        win._weather_update_in_progress = True
+        win._weather_worker("대전", (36.35, 127.38),
+                            store.data_dir / "weather_cache.json")
+        check("날씨 조회 실패 후 상태 해제",
+              wait_until(lambda: not win._weather_update_in_progress))
+    finally:
+        main_module.get_weather = _orig_weather
+
+    # 4) 공휴일 worker/콜백 실패 후에도 다음 업데이트가 가능하다.
+    _orig_holiday = main_module.update_holiday_cache
+    main_module.update_holiday_cache = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("스모크 공휴일 실패"))
+    try:
+        win._start_holiday_update(
+            manual=False,
+            done_callback=lambda *a: (_ for _ in ()).throw(
+                RuntimeError("스모크 콜백 실패")))
+        check("공휴일 실패·콜백 예외 후 상태 해제",
+              wait_until(lambda: not win._holiday_update_in_progress
+                         and not win._holiday_update_callbacks))
+    finally:
+        main_module.update_holiday_cache = _orig_holiday
+
+    # 5) 알람 팝업 최상단 처리 실패가 팝업/앱을 죽이지 않는다.
+    import alarm as alarm_module
+    _orig_front = alarm_module.bring_to_front
+    alarm_module.bring_to_front = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("스모크 최상단 실패"))
+    try:
+        safe_popup = AlarmPopup(alarm, today, event)
+        safe_popup.show()
+        app.processEvents()
+        check("알람 팝업 최상단 실패 후 표시 유지",
+              safe_popup.isVisible() and win.isVisible())
+        safe_popup.close()
+    finally:
+        alarm_module.bring_to_front = _orig_front
+
+    # 6) 주기 타이머 가속 + 자정 경계 시뮬레이션.
+    win._last_seen_date = today - timedelta(days=1)
+    win.calendar.select(today - timedelta(days=1), emit=False)
+    counters = {"alarm": 0, "date": 0, "mini": 0}
+    def _count(name, fn):
+        def _run():
+            counters[name] += 1
+            fn()
+        return _run
+    accel_timers = []
+    for name, fn, interval in (
+            ("alarm", win.scheduler.check, 5),
+            ("date", win._check_date_changed, 7),
+            ("mini", win.mini.refresh, 11)):
+        timer = _QTimer(win)
+        timer.timeout.connect(_count(name, fn))
+        timer.start(interval)
+        accel_timers.append(timer)
+    from PyQt6.QtCore import QEventLoop as _QEventLoop
+    _loop = _QEventLoop()
+    _QTimer.singleShot(500, _loop.quit)
+    _loop.exec()
+    for timer in accel_timers:
+        timer.stop()
+    check("가속 타이머 반복 실행·앱 생존",
+          all(value >= 2 for value in counters.values())
+          and win.isVisible())
+    check("자정 경계 후 오늘로 따라감",
+          win.calendar.selected == today
+          and win._last_seen_date == today)
 
     print("[종료 경로]")
     win.mini.allow_close = True

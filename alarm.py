@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from crashlog import log_exception, run_guarded
 from db import Alarm, Event, Store
 from hotkeys import bring_to_front
 from textutil import linkify_html
@@ -106,33 +107,44 @@ class AlarmPopup(QDialog):
         # 다른 창이 위로 올라와도 계속 최상단을 유지한다.
         self._top_timer = QTimer(self)
         self._top_timer.setInterval(2000)
-        self._top_timer.timeout.connect(
-            lambda: bring_to_front(self, topmost=True, flash=False,
-                                       activate=False))
+        self._top_timer.timeout.connect(self._keep_on_top)
         self._top_timer.start()
+
+    def _keep_on_top(self) -> None:
+        run_guarded(
+            "알람 팝업 최상단 유지",
+            lambda: bring_to_front(self, topmost=True, flash=False,
+                                   activate=False))
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
-        # 항상 최상단 + 포커스 + 작업표시줄 깜빡임
-        bring_to_front(self, topmost=True, flash=True)
+        # 항상 최상단 + 포커스 + 작업표시줄 깜빡임. 실패해도 팝업/앱은 산다.
+        run_guarded(
+            "알람 팝업 표시",
+            lambda: bring_to_front(self, topmost=True, flash=True))
         from PyQt6.QtWidgets import QApplication
-        QApplication.alert(self, 0)
+        run_guarded("알람 작업표시줄 알림",
+                    lambda: QApplication.alert(self, 0))
+
+    def _finish(self, signal) -> None:
+        self._handled = True
+        self._top_timer.stop()
+        run_guarded("알람 확인/스누즈 기록",
+                    lambda: signal.emit(self.alarm.id, self.occurrence))
 
     def _on_confirm(self) -> None:
-        self._handled = True
-        self.confirmed.emit(self.alarm.id, self.occurrence)
+        self._finish(self.confirmed)
         self.accept()
 
     def _on_snooze(self) -> None:
-        self._handled = True
-        self.snoozed.emit(self.alarm.id, self.occurrence)
+        self._finish(self.snoozed)
         self.accept()
 
     def closeEvent(self, event):  # noqa: N802
         # X 로 닫으면 확인한 것으로 처리해 다시 울리지 않게 한다.
+        self._top_timer.stop()
         if not self._handled:
-            self._handled = True
-            self.confirmed.emit(self.alarm.id, self.occurrence)
+            self._finish(self.confirmed)
         super().closeEvent(event)
 
 
@@ -157,33 +169,55 @@ class AlarmScheduler:
         QTimer.singleShot(1000, self.check)
 
     def check(self) -> None:
-        for alarm, occurrence in self.store.due_alarms():
-            key = (alarm.id, occurrence)
-            if key in self.open_popups:
-                continue
-            event = self.store.get_event(alarm.event_id)
-            if event is None:
-                continue
-            # 먼저 기록해 중복 팝업을 막는다.
-            from datetime import datetime
-            self.store.record_fire(alarm.id, occurrence, datetime.now())
+        """15초마다 도는 검사. 어떤 실패도 앱을 종료시키면 안 된다.
 
-            # 부모 창이 트레이로 숨겨져 있어도 팝업이 보이도록 부모 없이 띄운다.
-            popup = AlarmPopup(alarm, occurrence, event, None,
-                               font_pt=self.font_pt_provider(),
-                               dark=self.theme_provider())
-            popup.confirmed.connect(self._on_confirmed)
-            popup.snoozed.connect(self._on_snoozed)
-            popup.finished.connect(
-                lambda _result, k=key: self.open_popups.pop(k, None))
-            self.open_popups[key] = popup
-            popup.show()
-            bring_to_front(popup, topmost=True, flash=True)
-            if self.on_alarm is not None:
-                self.on_alarm(event)
+        DB 잠금(동기화 폴더), 깨진 일정 행, 팝업 생성 실패가 있어도
+        crash.log에 남기고 다음 검사에서 다시 시도한다.
+        """
+        try:
+            due = self.store.due_alarms()
+        except Exception:
+            log_exception("알람 검사")
+            return
+        for alarm, occurrence in due or []:
+            try:
+                self._fire(alarm, occurrence)
+            except Exception:
+                log_exception(
+                    f"알람 발화(alarm_id={getattr(alarm, 'id', '?')})")
+
+    def _fire(self, alarm: Alarm, occurrence: date) -> None:
+        key = (alarm.id, occurrence)
+        if key in self.open_popups:
+            return
+        event = self.store.get_event(alarm.event_id)
+        if event is None:
+            return
+        # 팝업을 먼저 만들어 생성 실패 시 기록이 남지 않게 한다.
+        # 부모 창이 트레이로 숨겨져 있어도 팝업이 보이도록 부모 없이 띄운다.
+        popup = AlarmPopup(alarm, occurrence, event, None,
+                           font_pt=self.font_pt_provider(),
+                           dark=self.theme_provider())
+        popup.confirmed.connect(self._on_confirmed)
+        popup.snoozed.connect(self._on_snoozed)
+        popup.finished.connect(
+            lambda _result, k=key: self.open_popups.pop(k, None))
+        # 표시 직전에 기록해 중복 팝업을 막는다. 기록 실패 시에는
+        # 팝업을 띄우지 않고 다음 검사에서 다시 시도한다.
+        from datetime import datetime
+        self.store.record_fire(alarm.id, occurrence, datetime.now())
+        self.open_popups[key] = popup
+        popup.show()
+        run_guarded(
+            "알람 팝업 최상단",
+            lambda: bring_to_front(popup, topmost=True, flash=True))
+        if self.on_alarm is not None:
+            run_guarded("알람 트레이 알림", self.on_alarm, event)
 
     def _on_confirmed(self, alarm_id: int, occurrence: date) -> None:
-        self.store.acknowledge(alarm_id, occurrence)
+        run_guarded("알람 확인 저장", self.store.acknowledge,
+                    alarm_id, occurrence)
 
     def _on_snoozed(self, alarm_id: int, occurrence: date) -> None:
-        self.store.snooze(alarm_id, occurrence, minutes=10)
+        run_guarded("알람 스누즈 저장", self.store.snooze,
+                    alarm_id, occurrence, minutes=10)
