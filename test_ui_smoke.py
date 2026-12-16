@@ -612,6 +612,42 @@ def main():
                   - sizes_before_collapse[1]) <= 2
           and win.panel_toggle_btn.text() == "▼ 일정 접기")
 
+
+    print("[한글 IME 기본 전환]")
+    from PyQt6.QtTest import QTest as _QTest
+    ime_calls = []
+    win.ime_helper._setter = lambda hwnd: ime_calls.append(hwnd)
+    win.settings.setValue("opt_korean_ime", True)
+    # 오프스크린에서는 setFocus가 FocusIn을 만들지 않아 직접 보낸다
+    from PyQt6.QtCore import QEvent as _QEvent
+    from PyQt6.QtGui import QFocusEvent as _QFocusEvent
+    app.sendEvent(win.natural_edit,
+                  _QFocusEvent(_QEvent.Type.FocusIn))
+    app.processEvents()
+    check("자연어 입력창 포커스 시 한글 IME 전환 호출",
+          len(ime_calls) >= 1)
+    _QTest.qWait(90)  # 지연 재적용 타이머까지 비운다
+    app.processEvents()
+    win.settings.setValue("opt_korean_ime", False)
+    before = len(ime_calls)
+    app.sendEvent(win.natural_edit,
+                  _QFocusEvent(_QEvent.Type.FocusIn))
+    app.processEvents()
+    _QTest.qWait(90)
+    app.processEvents()
+    check("옵션 끄면 IME 전환 안 함", len(ime_calls) == before)
+    dlg = SettingsDialog(win.settings, parent=win)
+    dlg.show()
+    app.processEvents()
+    check("설정에 한글 IME 옵션 있음",
+          hasattr(dlg, "korean_ime_check")
+          and not dlg.korean_ime_check.isChecked())
+    dlg.korean_ime_check.setChecked(True)
+    dlg._on_save()
+    app.processEvents()
+    check("한글 IME 옵션 저장됨",
+          win.settings.value("opt_korean_ime", False, type=bool))
+
     print("[일정 카드 다단 레이아웃]")
     for i in range(6):
         store.add_event(Event(
