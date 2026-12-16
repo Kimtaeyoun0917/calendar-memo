@@ -156,6 +156,14 @@ class SettingsDialog(QDialog):
                 "윈도우에서만 사용할 수 있습니다.")
         form.addRow("", self.autostart_check)
 
+        self.korean_ime_check = self._check(
+            "입력칸 포커스 시 한글 입력 모드로 전환 (윈도우)",
+            "opt_korean_ime", True)
+        self.korean_ime_check.setToolTip(
+            "일정 제목·메모·자연어 입력창에 포커스가 가면 "
+            "IME를 한글 모드로 바꿉니다.")
+        form.addRow("", self.korean_ime_check)
+
         # 표시 옵션
         form.addRow(QLabel("<b>달력 표시</b>"))
         self.show_count_check = self._check(
@@ -349,6 +357,7 @@ class SettingsDialog(QDialog):
         s.setValue("hotkey_mini", self._hotkey_text(self.hotkey_mini_edit))
         s.setValue("autostart", self.autostart_check.isChecked())
         for check in (self.tray_check, self.mini_top_check,
+                      self.korean_ime_check,
                       self.show_count_check, self.weather_check,
                       self.natural_check, self.alarm_default_check,
                       self.title_time_check, self.meeting_check,

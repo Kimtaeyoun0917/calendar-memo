@@ -61,6 +61,7 @@ from holidays import (
     update_holiday_cache,
 )
 from hotkeys import GlobalHotkeys, bring_to_front
+from ime import KoreanImeHelper
 from mini_calendar import MiniCalendar
 from share import build_share_html, build_share_text, events_to_ics, \
     parse_ics
@@ -243,6 +244,11 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         self.theme = apply_theme(app, self.theme_mode, self.font_pt) \
             if app is not None else None
+        # 입력칸 포커스 시 한글 IME 모드로 기본 전환 (윈도우 전용,
+        # 설정에서 끌 수 있음)
+        self.ime_helper = KoreanImeHelper(self.settings, self)
+        if app is not None:
+            app.installEventFilter(self.ime_helper)
         self.setWindowTitle("달력 메모")
         self.setWindowIcon(make_app_icon())
         self.resize(980, 900)
