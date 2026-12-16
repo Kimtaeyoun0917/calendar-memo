@@ -38,7 +38,9 @@ from db import Store
 
 def _hint(text: str) -> QLabel:
     label = QLabel(text)
-    label.setStyleSheet("color:#8a94a6; font-size:11px;")
+    from theme import current as _theme
+    label.setStyleSheet(
+        f"color:{_theme().muted}; font-size:11px;")
     label.setWordWrap(True)
     return label
 
@@ -115,6 +117,17 @@ class SettingsDialog(QDialog):
         self.preview = QLabel("미리보기: 12월 16일 회의 일정 메모")
         form.addRow("", self.preview)
         self._update_preview(current_pt)
+
+        self.theme_combo = QComboBox()
+        for label, key in [("시스템 설정 따르기", "system"),
+                           ("라이트", "light"), ("다크", "dark")]:
+            self.theme_combo.addItem(label, key)
+        current_theme = self.settings.value(
+            "theme_mode", "system", type=str)
+        for i in range(self.theme_combo.count()):
+            if self.theme_combo.itemData(i) == current_theme:
+                self.theme_combo.setCurrentIndex(i)
+        form.addRow("테마", self.theme_combo)
 
         self.hotkey_main_edit = self._make_hotkey_edit(
             self.settings.value("hotkey_main", "Ctrl+Alt+C", type=str))
@@ -331,6 +344,7 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         s = self.settings
         s.setValue("font_pt", self.font_spin.value())
+        s.setValue("theme_mode", self.theme_combo.currentData())
         s.setValue("hotkey_main", self._hotkey_text(self.hotkey_main_edit))
         s.setValue("hotkey_mini", self._hotkey_text(self.hotkey_mini_edit))
         s.setValue("autostart", self.autostart_check.isChecked())

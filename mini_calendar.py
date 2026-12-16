@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 
 from db import Store
 from holidays import holiday_name
+from theme import DARK, LIGHT, event_colors
 
 
 class MiniCalendar(QWidget):
@@ -32,11 +33,12 @@ class MiniCalendar(QWidget):
     visibility_changed = pyqtSignal(bool)
 
     def __init__(self, store: Store, settings, font_pt: int = 10,
-                 parent=None):
+                 dark: bool = False, parent=None):
         super().__init__(parent)
         self.store = store
         self.settings = settings
         self.font_pt = font_pt
+        self.theme = DARK if dark else LIGHT
         self.allow_close = False
         self._formatted: list[QDate] = []
 
@@ -91,7 +93,8 @@ class MiniCalendar(QWidget):
         layout.addWidget(add_btn)
 
         self.summary = QLabel("")
-        self.summary.setStyleSheet("color:#5a6577;")
+        self.summary.setStyleSheet(
+            f"color:{self.theme.muted};")
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
 
@@ -104,6 +107,11 @@ class MiniCalendar(QWidget):
 
     def selected_date(self) -> date:
         return self._to_date(self.calendar.selectedDate())
+
+    def apply_theme(self, dark: bool) -> None:
+        self.theme = DARK if dark else LIGHT
+        self.summary.setStyleSheet(f"color:{self.theme.muted};")
+        self.refresh()
 
     def apply_font(self, font_pt: int) -> None:
         self.font_pt = font_pt
@@ -134,11 +142,12 @@ class MiniCalendar(QWidget):
             fmt = QTextCharFormat()
             marked = False
             if holiday_name(day):
-                fmt.setForeground(QBrush(QColor("#e53935")))
+                fmt.setForeground(QBrush(QColor(self.theme.sunday)))
                 marked = True
             if events_by_date.get(day):
                 fmt.setFontWeight(QFont.Weight.Bold)
-                fmt.setBackground(QBrush(QColor("#dbeafe")))
+                fmt.setBackground(
+                    QBrush(QColor(self.theme.selected_bg)))
                 marked = True
             if marked:
                 qd = QDate(day.year, day.month, day.day)
@@ -187,8 +196,9 @@ class MiniCalendar(QWidget):
                     if ev.start_time else "")
             item = QListWidgetItem(f"{when}  {ev.title}")
             item.setData(Qt.ItemDataRole.UserRole, ev.id)
-            if ev.color:
-                item.setBackground(QBrush(QColor(ev.color)))
+            bg, fg, _accent = event_colors(ev.color, self.theme.dark)
+            item.setBackground(QBrush(QColor(bg)))
+            item.setForeground(QBrush(QColor(fg)))
             self.event_list.addItem(item)
 
     def _edit_selected(self, item: QListWidgetItem) -> None:

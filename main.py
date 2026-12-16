@@ -19,15 +19,17 @@ from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -55,6 +57,7 @@ from mini_calendar import MiniCalendar
 from share import build_share_html, build_share_text, events_to_ics, \
     parse_ics
 from smart import parse_natural
+from theme import apply_theme, event_colors, scaled
 from weather import geocode, get_weather, weather_label
 
 WEEKDAY_NAMES = ["월", "화", "수", "목", "금", "토", "일"]
@@ -93,19 +96,51 @@ def make_app_icon() -> QIcon:
     return QIcon(pixmap)
 
 
-def _lighten(hex_color: str) -> str:
-    """카드 배경용으로 색을 옅게 만든다."""
-    color = QColor(hex_color or "#dbeafe")
-    if not color.isValid():
-        color = QColor("#dbeafe")
-    return color.lighter(135).name()
+class EventCard(QFrame):
+    """일정 카드 한 장. 클릭 선택, 더블클릭 수정, 우클릭 메뉴."""
 
+    clicked = pyqtSignal(int)
+    double_clicked = pyqtSignal(int)
+    context_requested = pyqtSignal(int, object)
 
-def _accent(hex_color: str) -> str:
-    color = QColor(hex_color or BLUE)
-    if not color.isValid():
-        return BLUE
-    return color.darker(160).name()
+    def __init__(self, event_id: int, parent=None):
+        super().__init__(parent)
+        self.event_id = event_id
+        self._bg = "#dbeafe"
+        self._selected = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Preferred)
+
+    def set_colors(self, bg: str, accent: str, font_pt: int) -> None:
+        self._bg = bg
+        self._accent = accent
+        self._font_pt = font_pt
+        self._restyle()
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = selected
+        self._restyle()
+
+    def _restyle(self) -> None:
+        radius = scaled(10, self._font_pt)
+        border = (f"border:2px solid {self._accent};"
+                  if self._selected else "border:2px solid transparent;")
+        self.setStyleSheet(
+            f"EventCard {{ background:{self._bg};"
+            f" border-radius:{radius}px; {border} }}")
+
+    def mousePressEvent(self, event):  # noqa: N802
+        self.clicked.emit(self.event_id)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        self.double_clicked.emit(self.event_id)
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):  # noqa: N802
+        self.context_requested.emit(self.event_id, event.globalPos())
+        event.accept()
 
 
 class MainWindow(QMainWindow):
@@ -130,14 +165,19 @@ class MainWindow(QMainWindow):
         self.weather_update_done.connect(self._on_weather_done)
 
         self.font_pt = self.settings.value("font_pt", 10, type=int)
+        self.theme_mode = self.settings.value(
+            "theme_mode", "system", type=str)
+        app = QApplication.instance()
+        self.theme = apply_theme(app, self.theme_mode, self.font_pt) \
+            if app is not None else None
         self.setWindowTitle("달력 메모")
         self.setWindowIcon(make_app_icon())
         self.resize(980, 860)
-        self.setStyleSheet("QMainWindow { background: white; }")
 
         # 달력을 먼저 만든다. 제목/하단 바가 버튼 연결 시
         # self.calendar를 즉시 참조하므로 순서가 바뀌면 안 된다.
-        self.calendar = CalendarWidget(font_pt=self.font_pt)
+        self.calendar = CalendarWidget(font_pt=self.font_pt,
+                                       dark=self.theme.dark)
         self.calendar.set_options(
             show_count=self.settings.value(
                 "opt_show_count", True, type=bool),
@@ -149,40 +189,75 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(16, 10, 16, 10)
-        root.setSpacing(8)
+        self.root_layout = root
         root.addLayout(self._build_top_bar())
         root.addLayout(self._build_title_row())
-        root.addWidget(self.calendar, stretch=3)
 
-        divider = QFrame()
-        divider.setFrameShape(QFrame.Shape.HLine)
-        divider.setStyleSheet("color:#e5e9f0;")
-        root.addWidget(divider)
+        # 달력(위) / 해당 일 일정(아래) 높이 조절 스플리터
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setChildrenCollapsible(True)
+        self.splitter.setHandleWidth(6)
+        self.splitter.addWidget(self.calendar)
 
+        self.day_panel = QWidget()
+        panel_layout = QVBoxLayout(self.day_panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
         day_header = QHBoxLayout()
         self.day_title = QLabel("")
         day_header.addWidget(self.day_title)
         day_header.addStretch(1)
         self.day_subtitle = QLabel("")
-        self.day_subtitle.setStyleSheet("color:#8a94a6;")
         day_header.addWidget(self.day_subtitle)
-        root.addLayout(day_header)
+        self.collapse_btn = QPushButton("일정 접기 ▾")
+        self.collapse_btn.setToolTip(
+            "아래 일정 영역을 접어 달력을 크게 봅니다")
+        self.collapse_btn.clicked.connect(
+            lambda: self._set_day_panel_collapsed(True))
+        day_header.addWidget(self.collapse_btn)
+        panel_layout.addLayout(day_header)
 
-        self.event_list = QListWidget()
-        self.event_list.setStyleSheet(
-            "QListWidget { border:none; background:transparent; }"
-            "QListWidget::item { border:none; padding:2px 0; }")
-        self.event_list.itemDoubleClicked.connect(
-            lambda _item: self._edit_selected())
-        self.event_list.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu)
-        self.event_list.customContextMenuRequested.connect(
-            self._event_context_menu)
-        root.addWidget(self.event_list, stretch=2)
+        # 일정 카드 반응형 그리드 (너비 따라 1/2/3단 자동)
+        self.event_scroll = QScrollArea()
+        self.event_scroll.setWidgetResizable(True)
+        self.event_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.event_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.event_grid_widget = QWidget()
+        self.event_grid_widget.setStyleSheet("background:transparent;")
+        self.event_scroll.viewport().setStyleSheet(
+            "background:transparent;")
+        self.event_grid = QGridLayout(self.event_grid_widget)
+        self.event_grid.setContentsMargins(0, 0, 0, 0)
+        self.event_scroll.setWidget(self.event_grid_widget)
+        self.event_scroll.viewport().installEventFilter(self)
+        panel_layout.addWidget(self.event_scroll, stretch=1)
+        self.event_cards: list[EventCard] = []
+        self._day_events: list[Event] = []
+        self._selected_event_id_value = None
+        self._grid_columns = 1
+
+        self.splitter.addWidget(self.day_panel)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, True)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.calendar.setMinimumHeight(180)
+        self.day_panel.setMinimumHeight(0)
+        # 크기 힌트가 스플리터 비율을 임의로 재배분하지 않게 한다
+        for widget in (self.calendar, self.day_panel):
+            widget.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                 QSizePolicy.Policy.Ignored)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        handle = self.splitter.handle(1)
+        if handle is not None:
+            handle.installEventFilter(self)
+            handle.setToolTip(
+                "드래그해 높이 조절 · 더블클릭하면 일정 영역 접기/펼치기")
+        root.addWidget(self.splitter, stretch=1)
 
         root.addLayout(self._build_bottom_bar())
         self.setCentralWidget(central)
+        self._restore_splitter()
 
         self.calendar.date_selected.connect(self._on_date_selected)
         self.calendar.date_double_clicked.connect(
@@ -192,7 +267,8 @@ class MainWindow(QMainWindow):
         self.calendar.range_changed.connect(self.refresh)
 
         self.mini = MiniCalendar(store, self.settings,
-                                 font_pt=self.font_pt)
+                                 font_pt=self.font_pt,
+                                 dark=self.theme.dark)
         self.mini.add_requested.connect(self._add_event)
         self.mini.edit_requested.connect(self._edit_event_by_id)
         self.mini.visibility_changed.connect(
@@ -211,7 +287,8 @@ class MainWindow(QMainWindow):
 
         self.scheduler = AlarmScheduler(
             store, parent=self, on_alarm=self._tray_notify,
-            font_pt_provider=lambda: self.font_pt + 1)
+            font_pt_provider=lambda: self.font_pt + 1,
+            theme_provider=lambda: self.theme.dark)
         self.scheduler.start()
 
         self.holiday_timer = QTimer(self)
@@ -236,42 +313,31 @@ class MainWindow(QMainWindow):
 
     def _build_top_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
-        title = QLabel("📅 MY CALENDAR")
-        font = QFont()
-        font.setPointSize(15)
-        font.setBold(True)
-        title.setFont(font)
-        bar.addWidget(title)
+        self.app_title = QLabel("📅 MY CALENDAR")
+        bar.addWidget(self.app_title)
         bar.addStretch(1)
 
         self.natural_edit = QLineEdit()
         self.natural_edit.setPlaceholderText(
             "자연어 등록: 금요일 오후 3시 병원")
-        self.natural_edit.setMinimumWidth(260)
         self.natural_edit.returnPressed.connect(self._natural_add)
         bar.addWidget(self.natural_edit)
         self.natural_edit.setVisible(self.settings.value(
             "opt_natural_input", True, type=bool))
 
-        search_btn = QPushButton("🔍")
-        search_btn.setToolTip("일정 검색 (Ctrl+F)")
-        search_btn.setStyleSheet("border:none; font-size:16px;")
-        search_btn.clicked.connect(self._open_search)
-        bar.addWidget(search_btn)
-        settings_btn = QPushButton("⚙")
-        settings_btn.setToolTip("설정")
-        settings_btn.setStyleSheet("border:none; font-size:16px;")
-        settings_btn.clicked.connect(self._open_settings)
-        bar.addWidget(settings_btn)
+        self.search_btn = QPushButton("🔍")
+        self.search_btn.setToolTip("일정 검색 (Ctrl+F)")
+        self.search_btn.clicked.connect(self._open_search)
+        bar.addWidget(self.search_btn)
+        self.settings_btn = QPushButton("⚙")
+        self.settings_btn.setToolTip("설정")
+        self.settings_btn.clicked.connect(self._open_settings)
+        bar.addWidget(self.settings_btn)
         return bar
 
     def _build_title_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
         self.month_title = QLabel("")
-        font = QFont()
-        font.setPointSize(22)
-        font.setBold(True)
-        self.month_title.setFont(font)
         row.addWidget(self.month_title)
         row.addStretch(1)
 
@@ -285,23 +351,16 @@ class MainWindow(QMainWindow):
             self.view_buttons[mode] = btn
             row.addWidget(btn)
 
-        prev_btn = QPushButton("‹")
-        next_btn = QPushButton("›")
-        for btn, delta in ((prev_btn, -1), (next_btn, 1)):
-            btn.setFixedSize(36, 36)
-            btn.setStyleSheet(
-                "background:#eef2f7; border:none; border-radius:8px;"
-                " font-size:18px;")
+        self.prev_btn = QPushButton("‹")
+        self.next_btn = QPushButton("›")
+        for btn, delta in ((self.prev_btn, -1), (self.next_btn, 1)):
             btn.clicked.connect(
                 lambda _checked=False, d=delta: self.calendar.move(d))
             row.addWidget(btn)
 
-        today_btn = QPushButton("오늘")
-        today_btn.setStyleSheet(
-            f"background:{BLUE}; color:white; font-weight:bold;"
-            " border:none; border-radius:8px; padding:8px 16px;")
-        today_btn.clicked.connect(self.calendar.go_today)
-        row.addWidget(today_btn)
+        self.today_btn = QPushButton("오늘")
+        self.today_btn.clicked.connect(self.calendar.go_today)
+        row.addWidget(self.today_btn)
         self._sync_view_buttons()
         return row
 
@@ -311,14 +370,19 @@ class MainWindow(QMainWindow):
         mode = getattr(self.calendar, "view_mode", "month") \
             if hasattr(self, "calendar") else \
             self.settings.value("view_mode", "month", type=str)
+        theme = self.theme
+        radius = scaled(8, self.font_pt)
+        pad = (f"padding:{scaled(6, self.font_pt)}px"
+               f" {scaled(12, self.font_pt)}px;")
         for key, btn in self.view_buttons.items():
             btn.setChecked(key == mode)
             btn.setStyleSheet(
-                f"background:{BLUE}; color:white; font-weight:bold;"
-                " border:none; border-radius:8px; padding:6px 12px;"
+                f"background:{theme.accent}; color:{theme.on_accent};"
+                f" font-weight:bold; border:none;"
+                f" border-radius:{radius}px; {pad}"
                 if key == mode else
-                "background:#eef2f7; border:none; border-radius:8px;"
-                " padding:6px 12px;")
+                f"background:{theme.surface_alt}; color:{theme.text};"
+                f" border:none; border-radius:{radius}px; {pad}")
 
     def _set_view_mode(self, mode: str) -> None:
         self.settings.setValue("view_mode", mode)
@@ -332,6 +396,7 @@ class MainWindow(QMainWindow):
 
     def _build_bottom_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
+        self.bottom_buttons = []
         for label, handler in [
             ("달력", self.calendar.go_today),
             ("검색", self._open_search),
@@ -340,22 +405,195 @@ class MainWindow(QMainWindow):
             ("설정", self._open_settings),
         ]:
             btn = QPushButton(label)
-            btn.setStyleSheet(
-                "border:none; color:#5a6577; font-size:14px;"
-                " padding:6px 10px;")
             btn.clicked.connect(handler)
+            self.bottom_buttons.append(btn)
             bar.addWidget(btn)
+        self.panel_toggle_btn = QPushButton("일정 접기")
+        self.panel_toggle_btn.setToolTip(
+            "아래 일정 영역 접기/펼치기")
+        self.panel_toggle_btn.clicked.connect(self._toggle_day_panel)
+        self.bottom_buttons.append(self.panel_toggle_btn)
+        bar.addWidget(self.panel_toggle_btn)
         bar.addStretch(1)
-        add_btn = QPushButton("＋")
-        add_btn.setFixedSize(52, 52)
-        add_btn.setToolTip("일정 추가")
-        add_btn.setStyleSheet(
-            f"background:{BLUE}; color:white; font-size:24px;"
-            " font-weight:bold; border:none; border-radius:26px;")
-        add_btn.clicked.connect(
+        self.add_btn = QPushButton("＋")
+        self.add_btn.setToolTip("일정 추가")
+        self.add_btn.clicked.connect(
             lambda: self._add_event(self.calendar.selected))
-        bar.addWidget(add_btn)
+        bar.addWidget(self.add_btn)
         return bar
+
+    # -- 테마·폰트 스케일 ------------------------------------------------------
+
+    def _style_chrome(self) -> None:
+        """폰트 크기·테마에 맞춰 상단/하단 바 크기와 색을 다시 입힌다."""
+        theme, pt = self.theme, self.font_pt
+        margin_h, margin_v = scaled(16, pt), scaled(10, pt)
+        self.root_layout.setContentsMargins(
+            margin_h, margin_v, margin_h, margin_v)
+        self.root_layout.setSpacing(scaled(8, pt))
+
+        title_font = QFont()
+        title_font.setPointSize(pt + 5)
+        title_font.setBold(True)
+        self.app_title.setFont(title_font)
+        month_font = QFont()
+        month_font.setPointSize(pt + 12)
+        month_font.setBold(True)
+        self.month_title.setFont(month_font)
+        day_font = QFont()
+        day_font.setPointSize(pt + 6)
+        day_font.setBold(True)
+        self.day_title.setFont(day_font)
+        self.day_subtitle.setStyleSheet(f"color:{theme.muted};")
+
+        self.natural_edit.setMinimumWidth(scaled(150, pt))
+        icon_style = (f"border:none; background:transparent;"
+                      f" font-size:{pt + 6}pt;"
+                      f" padding:{scaled(4, pt)}px;")
+        self.search_btn.setStyleSheet(icon_style)
+        self.settings_btn.setStyleSheet(icon_style)
+
+        nav_size = scaled(36, pt)
+        for btn in (self.prev_btn, self.next_btn):
+            btn.setFixedSize(nav_size, nav_size)
+            btn.setStyleSheet(
+                f"background:{theme.surface_alt}; color:{theme.text};"
+                f" border:none; border-radius:{scaled(8, pt)}px;"
+                f" font-size:{pt + 8}pt;")
+        self.today_btn.setStyleSheet(
+            f"background:{theme.accent}; color:{theme.on_accent};"
+            f" font-weight:bold; border:none;"
+            f" border-radius:{scaled(8, pt)}px;"
+            f" padding:{scaled(8, pt)}px {scaled(16, pt)}px;")
+        self._sync_view_buttons()
+
+        for btn in self.bottom_buttons:
+            btn.setStyleSheet(
+                f"border:none; background:transparent;"
+                f" color:{theme.muted}; font-size:{pt + 1}pt;"
+                f" padding:{scaled(6, pt)}px {scaled(10, pt)}px;")
+        add_size = scaled(52, pt)
+        self.add_btn.setFixedSize(add_size, add_size)
+        self.add_btn.setStyleSheet(
+            f"background:{theme.accent}; color:{theme.on_accent};"
+            f" font-size:{pt + 14}pt; font-weight:bold; border:none;"
+            f" border-radius:{add_size // 2}px;")
+        self.event_grid.setSpacing(scaled(8, pt))
+        self._update_panel_toggle_text()
+
+    def _apply_appearance(self, font_pt: int) -> None:
+        """폰트 크기·테마를 전체 UI에 한 번에 적용한다."""
+        self.font_pt = font_pt
+        sizes_before = self.splitter.sizes() \
+            if hasattr(self, "splitter") and self.isVisible() else None
+        self.theme_mode = self.settings.value(
+            "theme_mode", "system", type=str)
+        app = QApplication.instance()
+        if app is not None:
+            self.theme = apply_theme(app, self.theme_mode, font_pt)
+        self.calendar.set_theme(self.theme.dark)
+        self.calendar.set_font_size(font_pt)
+        if hasattr(self, "mini"):
+            self.mini.apply_theme(self.theme.dark)
+            self.mini.apply_font(font_pt)
+        self._style_chrome()
+        self._render_day_cards()
+        self._relayout_cards()
+        if sizes_before and sum(sizes_before) > 0:
+            # 폰트·테마 변경으로 달력/일정 비율이 초기화되지 않게 유지
+            QTimer.singleShot(
+                0, lambda: self.splitter.setSizes(sizes_before))
+
+    # -- 달력/일정 영역 높이 조절·접기 ------------------------------------------
+
+    def _restore_splitter(self) -> None:
+        sizes = self.settings.value("splitter_sizes", None)
+        collapsed = self.settings.value(
+            "day_panel_collapsed", False, type=bool)
+        self._day_panel_collapsed = collapsed
+        self._last_splitter_sizes = None
+        if sizes:
+            try:
+                sizes = [int(v) for v in sizes]
+            except (TypeError, ValueError):
+                sizes = None
+        if sizes and len(sizes) == 2 and sizes[1] > 0:
+            self._last_splitter_sizes = sizes
+        if collapsed:
+            total = sum(sizes) if sizes else 700
+            initial = [total, 0]
+        elif sizes:
+            initial = sizes
+        else:
+            initial = [640, 220]
+        self.splitter.setSizes(initial)
+        # 창이 처음 배치될 때 크기 힌트로 덮이지 않게 표시 후 다시 적용
+        self._splitter_initial_sizes = initial
+
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        sizes = self.splitter.sizes()
+        if sizes[1] <= 0:
+            self._day_panel_collapsed = True
+            self.settings.setValue("day_panel_collapsed", True)
+        else:
+            self._day_panel_collapsed = False
+            self._last_splitter_sizes = sizes
+            self.settings.setValue("splitter_sizes", sizes)
+            self.settings.setValue("day_panel_collapsed", False)
+        self._update_panel_toggle_text()
+        self._relayout_cards()
+
+    def _set_day_panel_collapsed(self, collapsed: bool) -> None:
+        sizes = self.splitter.sizes()
+        total = sum(sizes) or 700
+        if collapsed:
+            if sizes[1] > 0:
+                self._last_splitter_sizes = sizes
+                self.settings.setValue("splitter_sizes", sizes)
+            self.splitter.setSizes([total, 0])
+        else:
+            restore = self._last_splitter_sizes
+            if not restore or restore[1] <= 0:
+                restore = [int(total * 0.6), int(total * 0.4)]
+            self.splitter.setSizes(restore)
+        self._day_panel_collapsed = collapsed
+        self.settings.setValue("day_panel_collapsed", collapsed)
+        self._update_panel_toggle_text()
+        self._relayout_cards()
+
+    def _toggle_day_panel(self) -> None:
+        self._set_day_panel_collapsed(not self._day_panel_collapsed)
+
+    def _update_panel_toggle_text(self) -> None:
+        collapsed = getattr(self, "_day_panel_collapsed", False)
+        if hasattr(self, "panel_toggle_btn"):
+            self.panel_toggle_btn.setText(
+                "일정 펼치기" if collapsed else "일정 접기")
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        from PyQt6.QtCore import QEvent
+        if event.type() == QEvent.Type.MouseButtonDblClick and \
+                obj is self.splitter.handle(1):
+            self._toggle_day_panel()
+            return True
+        if event.type() == QEvent.Type.Resize and hasattr(
+                self, "event_scroll") and \
+                obj is self.event_scroll.viewport():
+            self._relayout_cards()
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        initial = getattr(self, "_splitter_initial_sizes", None)
+        if initial:
+            self._splitter_initial_sizes = None
+            QTimer.singleShot(
+                0, lambda: self.splitter.setSizes(initial))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "event_scroll"):
+            self._relayout_cards()
 
     # -- 날짜 선택 / 일정 카드 --------------------------------------------------
 
@@ -364,10 +602,6 @@ class MainWindow(QMainWindow):
         weekday = WEEKDAY_NAMES[day.weekday()]
         holiday = holiday_name(day)
         self.day_title.setText(f"{day.month}월 {day.day}일 일정")
-        title_font = QFont()
-        title_font.setPointSize(self.font_pt + 6)
-        title_font.setBold(True)
-        self.day_title.setFont(title_font)
 
         events = self.store.events_on(day)
         subtitle = f"{weekday}요일 · 일정 {len(events)}개"
@@ -382,35 +616,93 @@ class MainWindow(QMainWindow):
                              f"{round(weather['tmin'])}°")
         self.day_subtitle.setText(subtitle)
 
-        self.event_list.clear()
-        if not events:
-            item = QListWidgetItem("일정이 없습니다. ＋ 버튼으로 추가하세요.")
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            item.setForeground(QColor("#8a94a6"))
-            self.event_list.addItem(item)
-            return
-        for ev in events:
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, ev.id)
-            if ev.memo:
-                item.setToolTip(ev.memo)
-            card = self._make_event_card(ev)
-            item.setSizeHint(card.sizeHint())
-            self.event_list.addItem(item)
-            self.event_list.setItemWidget(item, card)
+        self._day_events = events
+        if self._selected_event_id_value not in \
+                {ev.id for ev in events}:
+            self._selected_event_id_value = None
+        self._render_day_cards()
 
-    def _make_event_card(self, ev: Event) -> QWidget:
-        card = QFrame()
-        bg = _lighten(ev.color)
-        accent = _accent(ev.color)
-        card.setStyleSheet(
-            f"QFrame {{ background:{bg}; border-radius:10px; }}")
+    def _render_day_cards(self) -> None:
+        """선택한 날 일정 카드를 다시 만든다 (테마·폰트 반영)."""
+        if not hasattr(self, "event_grid"):
+            return
+        while self.event_grid.count():
+            item = self.event_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                # 삭제 대기 중 옛 카드가 화면에 남지 않게 즉시 분리
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        self.event_cards = []
+        if not self._day_events:
+            label = QLabel("일정이 없습니다. ＋ 버튼으로 추가하세요.")
+            label.setStyleSheet(f"color:{self.theme.muted};")
+            self.event_grid.addWidget(label, 0, 0)
+            self._grid_columns = 1
+            return
+        for ev in self._day_events:
+            card = self._make_event_card(ev)
+            card.clicked.connect(self._select_card)
+            card.double_clicked.connect(self._edit_event_by_id)
+            card.context_requested.connect(self._event_context_menu)
+            card.set_selected(
+                ev.id == self._selected_event_id_value)
+            self.event_cards.append(card)
+        self._relayout_cards(force=True)
+
+    def _card_columns(self) -> int:
+        """일정 영역 너비와 폰트 크기로 단 수를 정한다."""
+        width = self.event_scroll.viewport().width()
+        if width <= 0:
+            width = max(320, self.width() - scaled(32, self.font_pt))
+        min_card = scaled(250, self.font_pt)
+        spacing = scaled(8, self.font_pt)
+        return max(1, (width + spacing) // (min_card + spacing))
+
+    def _relayout_cards(self, force: bool = False) -> None:
+        """너비에 따라 카드를 1/2/3단으로 재배치한다."""
+        if not hasattr(self, "event_grid") or not self.event_cards:
+            return
+        columns = self._card_columns()
+        if not force and columns == self._grid_columns:
+            return
+        self._grid_columns = columns
+        for card in self.event_cards:
+            self.event_grid.removeWidget(card)
+        for col in range(max(columns, 4)):
+            self.event_grid.setColumnStretch(
+                col, 1 if col < columns else 0)
+        rows = (len(self.event_cards) + columns - 1) // columns
+        for row in range(rows + 1):
+            self.event_grid.setRowStretch(row, 1 if row == rows else 0)
+        for i, card in enumerate(self.event_cards):
+            self.event_grid.addWidget(
+                card, i // columns, i % columns)
+            card.show()
+
+    def _select_card(self, event_id: int) -> None:
+        self._selected_event_id_value = event_id
+        for card in self.event_cards:
+            card.set_selected(card.event_id == event_id)
+
+    def _make_event_card(self, ev: Event) -> EventCard:
+        card = EventCard(ev.id)
+        bg, fg, accent = event_colors(ev.color, self.theme.dark)
+        card.set_colors(bg, accent, self.font_pt)
+        card.setMinimumWidth(scaled(220, self.font_pt))
+        if ev.memo:
+            card.setToolTip(ev.memo)
         layout = QHBoxLayout(card)
-        layout.setContentsMargins(0, 8, 12, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(
+            0, scaled(8, self.font_pt), scaled(12, self.font_pt),
+            scaled(8, self.font_pt))
+        layout.setSpacing(scaled(10, self.font_pt))
         bar = QFrame()
-        bar.setFixedWidth(4)
-        bar.setStyleSheet(f"background:{accent}; border-radius:2px;")
+        bar.setFixedWidth(scaled(4, self.font_pt))
+        bar.setStyleSheet(
+            f"background:{accent};"
+            f" border-radius:{scaled(2, self.font_pt)}px;")
         layout.addWidget(bar)
 
         texts = QVBoxLayout()
@@ -436,17 +728,22 @@ class MainWindow(QMainWindow):
         if alarms:
             marks += "  ⏰"
         title_label = QLabel(f"{when}  {ev.title}{marks}".strip())
+        title_label.setStyleSheet(f"color:{fg}; background:transparent;")
+        title_label.setWordWrap(True)
         title_font = QFont()
         title_font.setPointSize(self.font_pt + 2)
         title_font.setBold(True)
         title_label.setFont(title_font)
+        card.title_label = title_label
         texts.addWidget(title_label)
 
         sub_parts = [p for p in (range_text, ev.location, ev.category)
                      if p]
         if sub_parts:
             sub = QLabel(" · ".join(sub_parts))
-            sub.setStyleSheet("color:#5a6577;")
+            sub.setStyleSheet(
+                f"color:{self.theme.muted}; background:transparent;")
+            sub.setWordWrap(True)
             texts.addWidget(sub)
         layout.addLayout(texts, stretch=1)
         return card
@@ -534,24 +831,17 @@ class MainWindow(QMainWindow):
             self.refresh()
 
     def _selected_event_id(self):
-        item = self.event_list.currentItem()
-        if item is None:
-            return None
-        return item.data(Qt.ItemDataRole.UserRole)
+        return self._selected_event_id_value
 
-    def _event_context_menu(self, pos) -> None:
-        item = self.event_list.itemAt(pos)
-        if item is None or item.data(Qt.ItemDataRole.UserRole) is None:
-            return
-        self.event_list.setCurrentItem(item)
-        event_id = item.data(Qt.ItemDataRole.UserRole)
+    def _event_context_menu(self, event_id: int, global_pos) -> None:
+        self._select_card(event_id)
         menu = QMenu(self)
         edit_action = menu.addAction("수정")
         share_html_action = menu.addAction("공유 HTML 내보내기 (첨부 포함)")
         share_text_action = menu.addAction("텍스트 요약 복사")
         menu.addSeparator()
         delete_action = menu.addAction("삭제 (휴지통으로)")
-        chosen = menu.exec(self.event_list.mapToGlobal(pos))
+        chosen = menu.exec(global_pos)
         if chosen is edit_action:
             self._edit_event_by_id(event_id)
         elif chosen is share_html_action:
@@ -876,15 +1166,7 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information, 5000)
 
     def _apply_font(self, font_pt: int) -> None:
-        self.font_pt = font_pt
-        app = QApplication.instance()
-        if app is not None:
-            font = app.font()
-            font.setPointSize(font_pt)
-            app.setFont(font)
-        self.calendar.set_font_size(font_pt)
-        if hasattr(self, "mini"):
-            self.mini.apply_font(font_pt)
+        self._apply_appearance(font_pt)
         self._on_date_selected(self.calendar.selected)
 
     # -- 단축키 / 미니 달력 -----------------------------------------------------
@@ -941,6 +1223,10 @@ class MainWindow(QMainWindow):
         mini_action = QAction("미니 달력 켜기/끄기", self)
         mini_action.triggered.connect(self._toggle_mini)
         menu.addAction(mini_action)
+
+        panel_action = QAction("일정 영역 접기/펼치기", self)
+        panel_action.triggered.connect(self._toggle_day_panel)
+        menu.addAction(panel_action)
 
         holiday_action = QAction("공휴일 지금 업데이트", self)
         holiday_action.triggered.connect(
