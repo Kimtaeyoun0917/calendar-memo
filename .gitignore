@@ -1,0 +1,28 @@
+# 데이터 (개인 일정·첨부파일은 저장소에 올리지 않음)
+*.db
+*.db-journal
+holidays_cache.json
+attachments/
+CalendarMemo/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# 편집기/OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# 백업 파일
+CalendarMemo-backup*.zip
+*.db-wal
+*.db-shm

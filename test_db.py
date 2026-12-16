@@ -1,0 +1,552 @@
+"""db.py 단독 테스트 (PyQt6 불필요). 실행: python test_db.py"""
+
+import tempfile
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+
+from db import (Alarm, Event, Store, alarm_due_on, due_occurrence,
+                next_occurrence, occurs_on)
+
+PASS = 0
+
+
+def check(name, condition):
+    global PASS
+    assert condition, f"실패: {name}"
+    PASS += 1
+    print(f"  ok - {name}")
+
+
+def make_alarm(repeat, start, end=None, alarm_time=time(9, 0),
+               created=None, enabled=True):
+    return Alarm(id=1, event_id=1, alarm_time=alarm_time,
+                 repeat_type=repeat, start_date=start, end_date=end,
+                 enabled=enabled, created_at=created)
+
+
+def test_alarm_due_on():
+    print("[alarm_due_on]")
+    d = date(2026, 12, 16)
+    check("once: 그날만", alarm_due_on(make_alarm("once", d), d))
+    check("once: 다음날 아님",
+          not alarm_due_on(make_alarm("once", d), d + timedelta(days=1)))
+    check("daily: 시작 전 아님",
+          not alarm_due_on(make_alarm("daily", d), d - timedelta(days=1)))
+    check("daily: 시작일", alarm_due_on(make_alarm("daily", d), d))
+    check("daily: 한 달 뒤도",
+          alarm_due_on(make_alarm("daily", d), d + timedelta(days=30)))
+    check("daily+종료일: 종료 후 아님",
+          not alarm_due_on(make_alarm("daily", d, d + timedelta(days=2)),
+                           d + timedelta(days=3)))
+    check("period: 기간 안",
+          alarm_due_on(make_alarm("period", d, d + timedelta(days=4)),
+                       d + timedelta(days=2)))
+    check("period: 마지막 날",
+          alarm_due_on(make_alarm("period", d, d + timedelta(days=4)),
+                       d + timedelta(days=4)))
+    check("period: 기간 후 아님",
+          not alarm_due_on(make_alarm("period", d, d + timedelta(days=4)),
+                           d + timedelta(days=5)))
+    check("비활성 알람은 안 울림",
+          not alarm_due_on(make_alarm("daily", d, enabled=False), d))
+
+
+def test_due_occurrence():
+    print("[due_occurrence]")
+    from db import AlarmFire
+    today = date(2026, 12, 16)
+    alarm = make_alarm("daily", today - timedelta(days=10),
+                       created=datetime(2026, 12, 1, 12, 0))
+
+    check("시각 전에는 안 울림",
+          due_occurrence(alarm, datetime(2026, 12, 16, 8, 59), []) is None)
+    check("시각 되면 울림",
+          due_occurrence(alarm, datetime(2026, 12, 16, 9, 0), []) == today)
+    check("늦게 켜도 그날은 울림",
+          due_occurrence(alarm, datetime(2026, 12, 16, 21, 30), []) == today)
+
+    fired = [AlarmFire(1, today, fired_at=datetime(2026, 12, 16, 9, 0),
+                       acknowledged=True)]
+    check("이미 울린 날은 중복 방지",
+          due_occurrence(alarm, datetime(2026, 12, 16, 10, 0), fired)
+          is None)
+
+    snoozed = [AlarmFire(1, today, fired_at=datetime(2026, 12, 16, 9, 0),
+                         snooze_until=datetime(2026, 12, 16, 9, 10))]
+    check("스누즈 시간 전에는 안 울림",
+          due_occurrence(alarm, datetime(2026, 12, 16, 9, 5), snoozed)
+          is None)
+    check("스누즈 시간 되면 다시 울림",
+          due_occurrence(alarm, datetime(2026, 12, 16, 9, 10), snoozed)
+          == today)
+
+    # 자정을 넘긴 스누즈
+    late = [AlarmFire(1, today, fired_at=datetime(2026, 12, 16, 23, 55),
+                      snooze_until=datetime(2026, 12, 17, 0, 5))]
+    check("자정 넘긴 스누즈도 울림",
+          due_occurrence(alarm, datetime(2026, 12, 17, 0, 6), late)
+          == today)
+
+    # 만든 시각보다 이른 occurrence 방지
+    new_alarm = make_alarm("daily", today,
+                           created=datetime(2026, 12, 16, 15, 0))
+    check("오늘 만든 매일 알람이 만들자마자 안 울림",
+          due_occurrence(new_alarm, datetime(2026, 12, 16, 15, 1), [])
+          is None)
+    check("내일은 정상적으로 울림",
+          due_occurrence(new_alarm, datetime(2026, 12, 17, 9, 0), [])
+          == date(2026, 12, 17))
+
+    # 기간 알람 종료 후
+    period = make_alarm("period", today, today + timedelta(days=2),
+                        created=datetime(2026, 12, 1, 12, 0))
+    check("기간 끝나면 안 울림",
+          due_occurrence(period, datetime(2026, 12, 19, 9, 30), []) is None)
+    check("기간 마지막 날 울림",
+          due_occurrence(period, datetime(2026, 12, 18, 9, 30), [])
+          == date(2026, 12, 18))
+
+
+def test_store():
+    print("[Store CRUD]")
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp))
+        day = date(2026, 12, 16)
+
+        ev = Event(None, "회의", day, time(10, 0), time(11, 0),
+                   False, "자료 준비")
+        store.add_event(ev)
+        check("일정 추가 후 id 부여", ev.id is not None)
+        check("날짜별 조회", len(store.events_on(day)) == 1)
+        check("다른 날짜엔 없음",
+              len(store.events_on(day + timedelta(days=1))) == 0)
+
+        ev2 = Event(None, "종일 행사", day, all_day=True)
+        store.add_event(ev2)
+        events = store.events_on(day)
+        check("종일 일정이 먼저 정렬", events[0].title == "종일 행사")
+
+        ev.title = "회의(변경)"
+        store.update_event(ev)
+        check("일정 수정", store.get_event(ev.id).title == "회의(변경)")
+
+        between = store.events_between(date(2026, 12, 1), date(2026, 12, 31))
+        check("월 단위 조회", len(between[day]) == 2)
+
+        # 첨부파일
+        src = Path(tmp) / "캡처.png"
+        src.write_bytes(b"\x89PNG fake")
+        att = store.add_attachment(ev.id, src)
+        check("이미지 첨부 판정", att.is_image)
+        check("첨부파일 복사됨", store.attachment_path(att).exists())
+        doc = Path(tmp) / "문서.pdf"
+        doc.write_bytes(b"%PDF fake")
+        att2 = store.add_attachment(ev.id, doc)
+        check("일반 파일 첨부", not att2.is_image)
+        check("첨부 목록 2개", len(store.list_attachments(ev.id)) == 2)
+
+        store.delete_attachment(att2.id)
+        check("첨부 삭제 시 실물도 삭제",
+              not store.attachment_path(att2).exists())
+
+        # 알람 저장/교체/삭제
+        alarm = Alarm(None, ev.id, time(9, 30), "period",
+                      day, day + timedelta(days=6))
+        store.set_alarm(alarm)
+        loaded = store.get_alarm(ev.id)
+        check("알람 저장", loaded is not None
+              and loaded.repeat_type == "period"
+              and loaded.alarm_time == time(9, 30))
+
+        store.set_alarm(Alarm(None, ev.id, time(8, 0), "daily", day))
+        loaded = store.get_alarm(ev.id)
+        check("알람 교체(일정당 1개)",
+              loaded.alarm_time == time(8, 0)
+              and len(store.list_alarms()) == 1)
+
+        # due_alarms 통합: created_at 을 과거로 돌려 오늘 울리게 한다
+        store.conn.execute(
+            "UPDATE alarms SET created_at='2026-12-01T00:00:00'")
+        store.conn.commit()
+        due = store.due_alarms(datetime(2026, 12, 16, 8, 5))
+        check("울릴 알람 감지", len(due) == 1 and due[0][1] == day)
+
+        store.record_fire(due[0][0].id, day, datetime(2026, 12, 16, 8, 5))
+        check("기록 후 중복 감지 없음",
+              store.due_alarms(datetime(2026, 12, 16, 8, 6)) == [])
+
+        store.snooze(due[0][0].id, day, minutes=10)
+        fires = store.list_fires(due[0][0].id)
+        check("스누즈 기록", fires[0].snooze_until is not None)
+        # 스누즈 만료 시점 이후로 검사 (실제 현재 시각 기준 +11분)
+        later = datetime.now() + timedelta(minutes=11)
+        due2 = store.due_alarms(later)
+        check("스누즈 만료 후 재감지", len(due2) == 1)
+
+        store.acknowledge(due[0][0].id, day)
+        check("확인 후 재감지 없음", store.due_alarms(later) == [])
+
+        # 삭제는 휴지통 이동 (첨부·알람 유지, 목록에서만 사라짐)
+        stored = store.attachment_path(att)
+        store.delete_event(ev.id)
+        check("삭제하면 휴지통으로", store.get_event(ev.id) is not None
+              and store.get_event(ev.id).deleted_at is not None)
+        check("휴지통 항목은 날짜 목록에 없음",
+              all(e.id != ev.id for e in store.events_on(day)))
+        check("휴지통에서도 첨부 실물 유지", stored.exists())
+        check("휴지통 일정의 알람은 안 울림",
+              store.due_alarms(datetime(2026, 12, 16, 8, 5)) == [])
+        check("휴지통 목록", [e.id for e in store.list_trash()] == [ev.id])
+
+        store.restore_event(ev.id)
+        check("복원하면 다시 보임",
+              any(e.id == ev.id for e in store.events_on(day)))
+        check("복원 후 휴지통 비어 있음", store.list_trash() == [])
+
+        # 영구 삭제 시 첨부·알람 함께 삭제
+        store.delete_event(ev.id)
+        store.purge_event(ev.id)
+        check("영구 삭제", store.get_event(ev.id) is None)
+        check("영구 삭제 시 첨부 실물 제거", not stored.exists())
+        check("영구 삭제 시 알람 제거", store.get_alarm(ev.id) is None)
+        store.close()
+
+
+def test_recurrence():
+    print("[반복 일정]")
+    base = Event(None, "주간 회의", date(2026, 12, 16),
+                 repeat_type="weekly")  # 수요일
+    check("매주: 같은 요일", occurs_on(base, date(2026, 12, 23)))
+    check("매주: 다른 요일 아님", not occurs_on(base, date(2026, 12, 24)))
+    check("매주: 시작 전 아님", not occurs_on(base, date(2026, 12, 9)))
+
+    monthly = Event(None, "월급날", date(2026, 1, 31),
+                    repeat_type="monthly")
+    check("매월: 31일 있는 달", occurs_on(monthly, date(2026, 3, 31)))
+    check("매월: 31일 없는 달은 건너뜀",
+          not occurs_on(monthly, date(2026, 2, 28)))
+
+    yearly = Event(None, "생일", date(2020, 2, 29), repeat_type="yearly")
+    check("매년: 윤년 2/29", occurs_on(yearly, date(2028, 2, 29)))
+    check("매년: 평년엔 없음", not occurs_on(yearly, date(2027, 2, 28)))
+
+    limited = Event(None, "기간 반복", date(2026, 12, 16),
+                    repeat_type="weekly",
+                    repeat_until=date(2026, 12, 31))
+    check("종료일 지나면 없음", not occurs_on(limited, date(2027, 1, 6)))
+    check("다음 발생일", next_occurrence(base, date(2026, 12, 17))
+          == date(2026, 12, 23))
+    check("종료 후 다음 발생일 없음",
+          next_occurrence(limited, date(2027, 1, 1)) is None)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp))
+        ev = Event(None, "수영 강습", date(2026, 12, 16), time(15, 0),
+                   repeat_type="weekly", color="#bbf7d0")
+        store.add_event(ev)
+        check("색상·반복 저장", store.get_event(ev.id).color == "#bbf7d0"
+              and store.get_event(ev.id).repeat_type == "weekly")
+        between = store.events_between(date(2026, 12, 1),
+                                       date(2026, 12, 31))
+        days = sorted(d for d, evs in between.items()
+                      if any(e.id == ev.id for e in evs))
+        check("월 조회에 반복 확장 (12/16, 23, 30)",
+              days == [date(2026, 12, 16), date(2026, 12, 23),
+                       date(2026, 12, 30)])
+        check("발생일 날짜로 표시",
+              store.events_on(date(2026, 12, 23))[0].date
+              == date(2026, 12, 23))
+        store.close()
+
+
+def test_trash_search_backup():
+    print("[휴지통/검색/백업]")
+    import zipfile
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp))
+        a = Event(None, "병원 예약", date(2026, 12, 20),
+                  memo="진료 링크 https://example.com/a")
+        b = Event(None, "병원비 정산", date(2026, 12, 21), memo="영수증")
+        c = Event(None, "장보기", date(2026, 12, 22), memo="병원 근처 마트")
+        for ev in (a, b, c):
+            store.add_event(ev)
+        src = Path(tmp) / "사진.png"
+        src.write_bytes(b"\x89PNG fake")
+        store.add_attachment(a.id, src)
+
+        check("검색: 제목+메모", len(store.search_events("병원")) == 3)
+        check("검색: 메모만 일치", len(store.search_events("영수증")) == 1)
+        check("검색: 빈 검색어", store.search_events("  ") == [])
+        check("검색: %는 와일드카드 아님",
+              store.search_events("%") == [])
+
+        store.delete_event(b.id)
+        check("검색: 기본은 휴지통 제외",
+              len(store.search_events("병원")) == 2)
+        check("검색: 휴지통 포함 선택",
+              len(store.search_events("병원", include_trash=True)) == 3)
+
+        store.delete_event(c.id)
+        check("휴지통 비우기 개수", store.empty_trash() == 2)
+        check("비운 뒤 복원 불가", store.get_event(b.id) is None)
+        check("남은 일정 유지", store.get_event(a.id) is not None)
+
+        dest = Path(tmp) / "backup.zip"
+        store.backup_zip(dest)
+        names = zipfile.ZipFile(dest).namelist()
+        check("백업 zip에 DB 포함", "calendar.db" in names)
+        check("백업 zip에 첨부 포함",
+              any(n.startswith("attachments/") for n in names))
+        store.close()
+
+
+def test_holidays_and_links():
+    print("[공휴일/링크]")
+    from holidays import holiday_name
+    from textutil import find_urls, linkify_html
+    check("2026 설날", holiday_name(date(2026, 2, 17)) == "설날")
+    check("2026 노동절 공휴일", holiday_name(date(2026, 5, 1)) == "노동절")
+    check("2026 제헌절 공휴일", holiday_name(date(2026, 7, 17)) == "제헌절")
+    check("2027 설날 대체공휴일",
+          holiday_name(date(2027, 2, 9)) == "대체공휴일(설날)")
+    check("평일은 공휴일 아님", holiday_name(date(2026, 12, 16)) is None)
+
+    urls = find_urls("링크 https://example.com/path. 그리고 www.naver.com 확인")
+    check("URL 2개 감지", len(urls) == 2)
+    check("문장 끝 마침표 제외", urls[0][2] == "https://example.com/path")
+    check("www는 https로", urls[1][2] == "https://www.naver.com")
+    html = linkify_html("<b>주의</b> https://example.com\n다음 줄")
+    check("HTML 이스케이프", "&lt;b&gt;" in html)
+    check("링크 태그 생성", '<a href="https://example.com">' in html)
+    check("줄바꿈 변환", "<br>" in html)
+
+
+def test_holiday_updates():
+    print("[공휴일 자동 업데이트]")
+    import holidays as holiday_module
+    from holidays import (
+        HolidayCache,
+        apply_fetched_holidays,
+        cache_is_stale,
+        load_cached_holidays,
+        merge_holidays,
+        parse_hyuilmoa_payload,
+        parse_nager_payload,
+        read_holiday_cache,
+        reset_holidays,
+        update_holiday_cache,
+        write_holiday_cache,
+    )
+
+    # 2026-12-16에 실제 Hyuilmoa 2027 응답에서 확인한 항목들이다.
+    hyuilmoa_sample = {
+        "country": "KR",
+        "checkedAt": "2026-11-05",
+        "year": 2027,
+        "holidays": [
+            {"date": "2027-01-01", "name": "신정", "type": "public"},
+            {"date": "2027-02-06", "name": "설날 연휴", "type": "public"},
+            {"date": "2027-02-07", "name": "설날", "type": "public"},
+            {"date": "2027-02-08", "name": "설날 연휴", "type": "public"},
+            {"date": "2027-02-09", "name": "대체공휴일(설날)",
+             "type": "substitute"},
+            {"date": "2027-03-01", "name": "3·1절", "type": "public"},
+            {"date": "2027-05-01", "name": "노동절", "type": "public"},
+            {"date": "2027-05-03", "name": "대체공휴일(노동절)",
+             "type": "substitute"},
+            {"date": "2027-05-05", "name": "어린이날", "type": "public"},
+            {"date": "2027-05-13", "name": "부처님오신날",
+             "type": "public"},
+            {"date": "2027-06-06", "name": "현충일", "type": "public"},
+            {"date": "2027-07-17", "name": "제헌절", "type": "public"},
+            {"date": "2027-07-19", "name": "대체공휴일(제헌절)",
+             "type": "substitute"},
+        ],
+    }
+    parsed_hyuilmoa = parse_hyuilmoa_payload(hyuilmoa_sample, 2027)
+    check("Hyuilmoa 실제 응답 파싱",
+          parsed_hyuilmoa[date(2027, 2, 7)] == "설날"
+          and parsed_hyuilmoa[date(2027, 5, 3)]
+          == "대체공휴일(노동절)")
+    check("Hyuilmoa 3·1절 이름 정규화",
+          parsed_hyuilmoa[date(2027, 3, 1)] == "삼일절")
+
+    # 2026-12-16에 실제 Nager.Date 2027/KR 응답에서 확인한 항목들이다.
+    # 원래 날짜(5/1, 7/17 등)가 빠지고 대체 날짜에 원래 이름이 붙는다.
+    nager_sample = [
+        {"date": "2027-01-01", "localName": "새해",
+         "name": "New Year's Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-02-06", "localName": "설날",
+         "name": "Lunar New Year", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-02-09", "localName": "설날",
+         "name": "Lunar New Year", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-02-08", "localName": "설날",
+         "name": "Lunar New Year", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-03-01", "localName": "3·1절",
+         "name": "Independence Movement Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-05-03", "localName": "노동절",
+         "name": "Labour Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-05-05", "localName": "어린이날",
+         "name": "Children's Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-05-13", "localName": "부처님 오신 날",
+         "name": "Buddha's Birthday", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-06-06", "localName": "현충일",
+         "name": "Memorial Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-07-19", "localName": "제헌절",
+         "name": "Constitution Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-08-16", "localName": "광복절",
+         "name": "Liberation Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+        {"date": "2027-12-27", "localName": "크리스마스",
+         "name": "Christmas Day", "countryCode": "KR",
+         "global": True, "types": ["Public"]},
+    ]
+    parsed_nager = parse_nager_payload(nager_sample, 2027)
+    check("Nager 실제 응답 파싱·이름 정규화",
+          parsed_nager[date(2027, 1, 1)] == "신정"
+          and parsed_nager[date(2027, 5, 13)] == "부처님오신날")
+    check("Nager 고정 공휴일 대체일 추론",
+          parsed_nager[date(2027, 5, 3)] == "대체공휴일(노동절)"
+          and parsed_nager[date(2027, 7, 19)] == "대체공휴일(제헌절)"
+          and parsed_nager[date(2027, 12, 27)] == "대체공휴일(성탄절)")
+
+    merged = merge_holidays({
+        date(2028, 1, 1): "신정",
+        date(2026, 6, 3): "온라인 이름",
+    })
+    check("병합: 온라인 미래 연도 추가",
+          merged[date(2028, 1, 1)] == "신정")
+    check("병합: 내장 선거일 유지",
+          merged[date(2026, 6, 3)] == "전국동시지방선거일")
+
+    now = datetime(2027, 1, 15, 9, 0)
+    fresh = HolidayCache(
+        holidays={date(2027, 1, 1): "신정"},
+        updated_at=now - timedelta(days=29),
+        years=[2027, 2028],
+    )
+    old = HolidayCache(
+        holidays={date(2027, 1, 1): "신정"},
+        updated_at=now - timedelta(days=30),
+        years=[2027, 2028],
+    )
+    check("캐시 신선도: 29일은 유지",
+          not cache_is_stale(fresh, now=now, years=[2027, 2028]))
+    check("캐시 신선도: 30일은 업데이트",
+          cache_is_stale(old, now=now, years=[2027, 2028]))
+    check("캐시 신선도: 필요한 연도 누락",
+          cache_is_stale(fresh, now=now, years=[2027, 2029]))
+    check("캐시 신선도: 캐시 없음",
+          cache_is_stale(None, now=now, years=[2027, 2028]))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_path = Path(tmp) / "holidays_cache.json"
+
+        def fake_fetcher(url):
+            if "hyuilmoa.com" in url:
+                return hyuilmoa_sample
+            raise OSError("network down")
+
+        result = update_holiday_cache(
+            cache_path,
+            years=[2027],
+            fetcher=fake_fetcher,
+            now=now,
+            apply=True,
+        )
+        check("한 소스 실패해도 다른 소스로 업데이트", result.success)
+        check("업데이트 소스 기록", result.sources == ["Hyuilmoa"])
+        check("캐시 파일 저장", cache_path.exists())
+        loaded = read_holiday_cache(cache_path)
+        check("캐시 다시 읽기", loaded is not None
+              and loaded.updated_at == now
+              and loaded.holidays[date(2027, 7, 17)] == "제헌절")
+        check("업데이트 후에도 내장 선거일 유지",
+              holiday_module.holiday_name(date(2026, 6, 3))
+              == "전국동시지방선거일")
+
+        before = cache_path.read_bytes()
+
+        def failing_fetcher(_url):
+            raise OSError("offline")
+
+        failed = update_holiday_cache(
+            cache_path,
+            years=[2027],
+            fetcher=failing_fetcher,
+            now=now + timedelta(days=40),
+        )
+        check("네트워크 실패 시 실패 결과 반환", not failed.success)
+        check("네트워크 실패 시 기존 캐시 보존",
+              cache_path.read_bytes() == before)
+        check("네트워크 실패 시 기존 표시 데이터 유지",
+              holiday_module.holiday_name(date(2027, 7, 19))
+              == "대체공휴일(제헌절)")
+
+        # 깨진 캐시는 앱을 죽이지 않고 내장 데이터로 폴백한다.
+        cache_path.write_text("{broken", encoding="utf-8")
+        check("깨진 캐시는 무시", load_cached_holidays(cache_path) is None)
+        check("깨진 캐시 후 내장 데이터 폴백",
+              holiday_module.holiday_name(date(2026, 5, 1)) == "노동절")
+
+        # 직접 쓴 캐시도 적용할 수 있다.
+        write_holiday_cache(cache_path, HolidayCache(
+            holidays={date(2028, 5, 1): "노동절"},
+            updated_at=now,
+            years=[2028],
+            sources=["test"],
+        ))
+        apply_fetched_holidays({date(2028, 5, 1): "노동절"})
+        check("미래 연도 공휴일 적용",
+              holiday_module.holiday_name(date(2028, 5, 1)) == "노동절")
+        reset_holidays()
+
+
+def test_migration():
+    print("[옛 DB 마이그레이션]")
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = sqlite3.connect(str(Path(tmp) / "calendar.db"))
+        conn.executescript("""
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL, date TEXT NOT NULL,
+                start_time TEXT, end_time TEXT,
+                all_day INTEGER NOT NULL DEFAULT 0,
+                memo TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            INSERT INTO events(title, date, created_at, updated_at)
+            VALUES ('옛 일정', '2026-12-16', '2026-12-01', '2026-12-01');
+        """)
+        conn.commit()
+        conn.close()
+        store = Store(Path(tmp))
+        events = store.events_on(date(2026, 12, 16))
+        check("옛 일정 그대로 조회", len(events) == 1
+              and events[0].title == "옛 일정")
+        check("새 열 기본값", events[0].color == ""
+              and events[0].repeat_type == "none"
+              and events[0].deleted_at is None)
+        store.close()
+
+
+if __name__ == "__main__":
+    test_alarm_due_on()
+    test_due_occurrence()
+    test_store()
+    test_recurrence()
+    test_trash_search_backup()
+    test_holidays_and_links()
+    test_holiday_updates()
+    test_migration()
+    print(f"\n전부 통과 ({PASS}개 검사)")

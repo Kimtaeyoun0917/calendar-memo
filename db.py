@@ -1,0 +1,644 @@
+"""데이터 계층: SQLite 저장소와 알람 판정 로직.
+
+UI(PyQt6)에 의존하지 않으므로 단독으로 테스트할 수 있다.
+
+데이터 위치
+-----------
+- Windows: %APPDATA%\\CalendarMemo\\
+- 그 외:   ~/.local/share/CalendarMemo/
+- 환경 변수 CALENDAR_MEMO_HOME 이 있으면 그 폴더를 쓴다(테스트용).
+
+폴더 안에 calendar.db(SQLite)와 attachments/(첨부파일 복사본)가 생긴다.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import tempfile
+import zipfile
+import uuid
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Optional
+
+APP_NAME = "CalendarMemo"
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+
+
+def default_data_dir() -> Path:
+    override = os.environ.get("CALENDAR_MEMO_HOME")
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home())
+        return Path(base) / APP_NAME
+    return Path.home() / ".local" / "share" / APP_NAME
+
+
+# ---------------------------------------------------------------------------
+# 모델
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Event:
+    id: Optional[int]
+    title: str
+    date: date
+    start_time: Optional[time] = None
+    end_time: Optional[time] = None
+    all_day: bool = False
+    memo: str = ""
+    color: str = ""                       # 달력 라벨 색상 (예: "#fde68a")
+    repeat_type: str = "none"             # none | weekly | monthly | yearly
+    repeat_until: Optional[date] = None   # 반복 종료일 (없으면 무기한)
+    deleted_at: Optional[datetime] = None  # 휴지통에 들어간 시각
+
+
+@dataclass
+class Attachment:
+    id: Optional[int]
+    event_id: int
+    filename: str          # 원래 파일 이름 (표시용)
+    stored_name: str       # attachments 폴더 안의 실제 파일 이름
+    is_image: bool = False
+
+
+@dataclass
+class Alarm:
+    id: Optional[int]
+    event_id: int
+    alarm_time: time
+    # 'once'   : start_date 하루만
+    # 'daily'  : start_date 부터 매일 (end_date 가 있으면 그날까지)
+    # 'period' : start_date ~ end_date 기간 동안 매일
+    repeat_type: str = "once"
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    enabled: bool = True
+    created_at: Optional[datetime] = None
+
+
+# ---------------------------------------------------------------------------
+# 알람 판정 로직 (순수 함수 — 테스트 대상)
+# ---------------------------------------------------------------------------
+
+def alarm_due_on(alarm: Alarm, day: date) -> bool:
+    """이 알람이 해당 날짜에 울려야 하는가."""
+    if not alarm.enabled or alarm.start_date is None:
+        return False
+    if alarm.repeat_type == "once":
+        return day == alarm.start_date
+    if alarm.repeat_type == "daily":
+        if day < alarm.start_date:
+            return False
+        return alarm.end_date is None or day <= alarm.end_date
+    if alarm.repeat_type == "period":
+        if alarm.end_date is None:
+            return day >= alarm.start_date
+        return alarm.start_date <= day <= alarm.end_date
+    return False
+
+
+@dataclass
+class AlarmFire:
+    """한 번의 알람 발생(occurrence)에 대한 기록."""
+    alarm_id: int
+    occurrence_date: date
+    fired_at: Optional[datetime] = None
+    snooze_until: Optional[datetime] = None
+    acknowledged: bool = False
+
+
+def due_occurrence(
+    alarm: Alarm,
+    now: datetime,
+    fires: list[AlarmFire],
+) -> Optional[date]:
+    """지금 울려야 하면 그 occurrence 날짜를, 아니면 None 을 반환한다.
+
+    규칙
+    ----
+    - 스누즈: snooze_until 이 지났고 아직 확인(acknowledged)하지 않았으면
+      다시 울린다. (날짜가 바뀌어도 스누즈는 유효하다.)
+    - 정규 발생: 오늘 울릴 날이고, 알람 시각이 지났고, 오늘 occurrence
+      기록이 아직 없으면 울린다.
+    - 알람을 만든 시각보다 이른 occurrence 는 울리지 않는다.
+      (예: 오늘 15시에 만든 '매일 09시' 알람이 만들자마자 울리는 것 방지)
+    - 이미 울린 occurrence 는 다시 울리지 않는다(중복 방지).
+    """
+    if not alarm.enabled:
+        return None
+
+    by_date = {f.occurrence_date: f for f in fires if f.alarm_id == alarm.id}
+
+    # 1) 스누즈 재알림
+    for fire in by_date.values():
+        if (
+            fire.snooze_until is not None
+            and fire.snooze_until <= now
+            and not fire.acknowledged
+        ):
+            return fire.occurrence_date
+
+    # 2) 오늘의 정규 발생
+    today = now.date()
+    if not alarm_due_on(alarm, today):
+        return None
+    occurrence_dt = datetime.combine(today, alarm.alarm_time)
+    if occurrence_dt > now:
+        return None
+    if alarm.created_at is not None and occurrence_dt < alarm.created_at:
+        return None
+    if today in by_date:
+        return None  # 이미 울렸거나 스누즈 대기 중
+    return today
+
+
+# ---------------------------------------------------------------------------
+# 반복 일정 판정 (순수 함수 — 테스트 대상)
+# ---------------------------------------------------------------------------
+
+def occurs_on(event: Event, day: date) -> bool:
+    """이 일정이 해당 날짜에 발생하는가 (반복 포함)."""
+    if day < event.date:
+        return False
+    if event.repeat_until is not None and day > event.repeat_until:
+        return False
+    if event.repeat_type == "weekly":
+        return day.weekday() == event.date.weekday()
+    if event.repeat_type == "monthly":
+        # 31일 일정은 31일이 없는 달에는 발생하지 않는다.
+        return day.day == event.date.day
+    if event.repeat_type == "yearly":
+        return (day.month, day.day) == (event.date.month, event.date.day)
+    return day == event.date
+
+
+def next_occurrence(event: Event, from_day: date) -> Optional[date]:
+    """from_day 이후 첫 발생일. 없으면 None (최대 약 5년 탐색)."""
+    day = max(from_day, event.date)
+    for _ in range(366 * 5):
+        if event.repeat_until is not None and day > event.repeat_until:
+            return None
+        if occurs_on(event, day):
+            return day
+        day += timedelta(days=1)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 저장소
+# ---------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    title      TEXT NOT NULL,
+    date       TEXT NOT NULL,             -- YYYY-MM-DD
+    start_time TEXT,                      -- HH:MM
+    end_time   TEXT,                      -- HH:MM
+    all_day    INTEGER NOT NULL DEFAULT 0,
+    memo       TEXT NOT NULL DEFAULT '',
+    color      TEXT NOT NULL DEFAULT '',
+    repeat_type  TEXT NOT NULL DEFAULT 'none',
+    repeat_until TEXT,
+    deleted_at   TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_date ON events(date);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id    INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    filename    TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    is_image    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alarms (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id    INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    alarm_time  TEXT NOT NULL,            -- HH:MM
+    repeat_type TEXT NOT NULL DEFAULT 'once',
+    start_date  TEXT,                     -- YYYY-MM-DD
+    end_date    TEXT,                     -- YYYY-MM-DD
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alarm_fires (
+    alarm_id        INTEGER NOT NULL REFERENCES alarms(id) ON DELETE CASCADE,
+    occurrence_date TEXT NOT NULL,        -- YYYY-MM-DD
+    fired_at        TEXT,
+    snooze_until    TEXT,
+    acknowledged    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (alarm_id, occurrence_date)
+);
+"""
+
+
+def _fmt_date(d: Optional[date]) -> Optional[str]:
+    return d.isoformat() if d else None
+
+
+def _parse_date(s: Optional[str]) -> Optional[date]:
+    return date.fromisoformat(s) if s else None
+
+
+def _fmt_time(t: Optional[time]) -> Optional[str]:
+    return t.strftime("%H:%M") if t else None
+
+
+def _parse_time(s: Optional[str]) -> Optional[time]:
+    if not s:
+        return None
+    hh, mm = s.split(":")
+    return time(int(hh), int(mm))
+
+
+def _fmt_dt(dt: Optional[datetime]) -> Optional[str]:
+    return dt.isoformat(timespec="seconds") if dt else None
+
+
+def _parse_dt(s: Optional[str]) -> Optional[datetime]:
+    return datetime.fromisoformat(s) if s else None
+
+
+class Store:
+    """SQLite 기반 저장소. data_dir 을 주면 그 폴더를 쓴다."""
+
+    def __init__(self, data_dir: Optional[Path] = None):
+        self.data_dir = Path(data_dir) if data_dir else default_data_dir()
+        self.attachments_dir = self.data_dir / "attachments"
+        self.attachments_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "calendar.db"
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
+
+    def _migrate(self) -> None:
+        """옛 버전 DB에 새 열을 추가한다."""
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
+        additions = {
+            "color": "TEXT NOT NULL DEFAULT ''",
+            "repeat_type": "TEXT NOT NULL DEFAULT 'none'",
+            "repeat_until": "TEXT",
+            "deleted_at": "TEXT",
+        }
+        for name, decl in additions.items():
+            if name not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE events ADD COLUMN {name} {decl}")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # -- 일정 ---------------------------------------------------------------
+
+    def add_event(self, ev: Event) -> int:
+        now = _fmt_dt(datetime.now())
+        cur = self.conn.execute(
+            "INSERT INTO events(title, date, start_time, end_time, all_day,"
+            " memo, color, repeat_type, repeat_until, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (ev.title, _fmt_date(ev.date), _fmt_time(ev.start_time),
+             _fmt_time(ev.end_time), int(ev.all_day), ev.memo, ev.color,
+             ev.repeat_type, _fmt_date(ev.repeat_until), now, now),
+        )
+        self.conn.commit()
+        ev.id = cur.lastrowid
+        return ev.id
+
+    def update_event(self, ev: Event) -> None:
+        assert ev.id is not None
+        self.conn.execute(
+            "UPDATE events SET title=?, date=?, start_time=?, end_time=?,"
+            " all_day=?, memo=?, color=?, repeat_type=?, repeat_until=?,"
+            " updated_at=? WHERE id=?",
+            (ev.title, _fmt_date(ev.date), _fmt_time(ev.start_time),
+             _fmt_time(ev.end_time), int(ev.all_day), ev.memo, ev.color,
+             ev.repeat_type, _fmt_date(ev.repeat_until),
+             _fmt_dt(datetime.now()), ev.id),
+        )
+        self.conn.commit()
+
+    def delete_event(self, event_id: int) -> None:
+        """일정을 휴지통으로 이동한다 (바로 지우지 않음).
+
+        휴지통 항목은 자동 삭제되지 않고 영원히 보관되며,
+        비우기는 사용자가 수동으로 할 때만 일어난다.
+        """
+        self.conn.execute(
+            "UPDATE events SET deleted_at=? WHERE id=?",
+            (_fmt_dt(datetime.now()), event_id))
+        self.conn.commit()
+
+    def restore_event(self, event_id: int) -> None:
+        """휴지통에서 일정을 복원한다."""
+        self.conn.execute(
+            "UPDATE events SET deleted_at=NULL WHERE id=?", (event_id,))
+        self.conn.commit()
+
+    def purge_event(self, event_id: int) -> None:
+        """일정을 영구 삭제한다 (첨부파일 실물 포함)."""
+        for att in self.list_attachments(event_id):
+            self._remove_stored_file(att.stored_name)
+        self.conn.execute("DELETE FROM events WHERE id=?", (event_id,))
+        self.conn.commit()
+
+    def empty_trash(self) -> int:
+        """휴지통을 비운다 (수동 호출 전용). 지운 개수를 반환한다."""
+        ids = [r["id"] for r in self.conn.execute(
+            "SELECT id FROM events WHERE deleted_at IS NOT NULL")]
+        for event_id in ids:
+            self.purge_event(event_id)
+        return len(ids)
+
+    def list_trash(self) -> list[Event]:
+        """휴지통 항목 (최근에 버린 순)."""
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE deleted_at IS NOT NULL"
+            " ORDER BY deleted_at DESC, id DESC").fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def search_events(self, query: str,
+                      include_trash: bool = False) -> list[Event]:
+        """제목·메모에서 검색한다 (반복 일정은 원본 1건으로)."""
+        query = query.strip()
+        if not query:
+            return []
+        like = "%" + query.replace("\\", "\\\\").replace(
+            "%", "\\%").replace("_", "\\_") + "%"
+        sql = ("SELECT * FROM events WHERE (title LIKE ? ESCAPE '\\'"
+               " OR memo LIKE ? ESCAPE '\\')")
+        if not include_trash:
+            sql += " AND deleted_at IS NULL"
+        sql += " ORDER BY date DESC, id DESC"
+        rows = self.conn.execute(sql, (like, like)).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def get_event(self, event_id: int) -> Optional[Event]:
+        row = self.conn.execute(
+            "SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        return self._row_to_event(row) if row else None
+
+    def _candidates(self, first: date, last: date) -> list[Event]:
+        """기간 안에 발생할 수 있는 일정 (휴지통 제외, 반복 포함)."""
+        rows = self.conn.execute(
+            "SELECT * FROM events WHERE deleted_at IS NULL AND date <= ?"
+            " AND (repeat_type = 'none' AND date >= ?"
+            "      OR repeat_type != 'none'"
+            "         AND (repeat_until IS NULL OR repeat_until >= ?))",
+            (_fmt_date(last), _fmt_date(first), _fmt_date(first))).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    @staticmethod
+    def _sort_key(ev: Event):
+        return (0 if ev.all_day else 1, ev.start_time is None,
+                ev.start_time or time(0, 0), ev.id or 0)
+
+    def events_on(self, day: date) -> list[Event]:
+        """그날 발생하는 일정 (반복 일정의 발생일은 date가 그날로 바뀜)."""
+        result = [replace(ev, date=day)
+                  for ev in self._candidates(day, day)
+                  if occurs_on(ev, day)]
+        result.sort(key=self._sort_key)
+        return result
+
+    # -- 백업 -----------------------------------------------------------------
+
+    def backup_zip(self, dest: Path) -> Path:
+        """DB와 첨부파일을 zip 하나로 내보낸다."""
+        dest = Path(dest)
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "calendar.db"
+            target = sqlite3.connect(str(snapshot))
+            try:
+                self.conn.backup(target)
+            finally:
+                target.close()
+            with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.write(snapshot, "calendar.db")
+                for path in sorted(self.attachments_dir.iterdir()):
+                    if path.is_file():
+                        zf.write(path, f"attachments/{path.name}")
+        return dest
+
+    def events_between(self, first: date, last: date) -> dict[date, list[Event]]:
+        """달력 한 달 분량을 날짜별로 묶어 반환한다 (반복 확장 포함)."""
+        result: dict[date, list[Event]] = {}
+        for ev in self._candidates(first, last):
+            day = max(first, ev.date)
+            while day <= last:
+                if occurs_on(ev, day):
+                    result.setdefault(day, []).append(replace(ev, date=day))
+                day += timedelta(days=1)
+        for events in result.values():
+            events.sort(key=self._sort_key)
+        return result
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> Event:
+        return Event(
+            id=row["id"],
+            title=row["title"],
+            date=_parse_date(row["date"]),
+            start_time=_parse_time(row["start_time"]),
+            end_time=_parse_time(row["end_time"]),
+            all_day=bool(row["all_day"]),
+            memo=row["memo"],
+            color=row["color"] or "",
+            repeat_type=row["repeat_type"] or "none",
+            repeat_until=_parse_date(row["repeat_until"]),
+            deleted_at=_parse_dt(row["deleted_at"]),
+        )
+
+    # -- 첨부파일 -------------------------------------------------------------
+
+    def add_attachment(self, event_id: int, source_path: Path,
+                       display_name: Optional[str] = None) -> Attachment:
+        """파일을 attachments 폴더로 복사해 보관하고 기록한다."""
+        source_path = Path(source_path)
+        filename = display_name or source_path.name
+        ext = Path(filename).suffix.lower()
+        stored_name = f"{uuid.uuid4().hex}{ext}"
+        shutil.copyfile(source_path, self.attachments_dir / stored_name)
+        is_image = ext in IMAGE_EXTENSIONS
+        cur = self.conn.execute(
+            "INSERT INTO attachments(event_id, filename, stored_name,"
+            " is_image, created_at) VALUES (?,?,?,?,?)",
+            (event_id, filename, stored_name, int(is_image),
+             _fmt_dt(datetime.now())),
+        )
+        self.conn.commit()
+        return Attachment(cur.lastrowid, event_id, filename, stored_name,
+                          is_image)
+
+    def list_attachments(self, event_id: int) -> list[Attachment]:
+        rows = self.conn.execute(
+            "SELECT * FROM attachments WHERE event_id=? ORDER BY id",
+            (event_id,)).fetchall()
+        return [
+            Attachment(r["id"], r["event_id"], r["filename"],
+                       r["stored_name"], bool(r["is_image"]))
+            for r in rows
+        ]
+
+    def delete_attachment(self, attachment_id: int) -> None:
+        row = self.conn.execute(
+            "SELECT stored_name FROM attachments WHERE id=?",
+            (attachment_id,)).fetchone()
+        if row:
+            self._remove_stored_file(row["stored_name"])
+        self.conn.execute("DELETE FROM attachments WHERE id=?",
+                          (attachment_id,))
+        self.conn.commit()
+
+    def attachment_path(self, att: Attachment) -> Path:
+        return self.attachments_dir / att.stored_name
+
+    def _remove_stored_file(self, stored_name: str) -> None:
+        try:
+            (self.attachments_dir / stored_name).unlink()
+        except FileNotFoundError:
+            pass
+
+    # -- 알람 ---------------------------------------------------------------
+
+    def set_alarm(self, alarm: Alarm) -> int:
+        """일정당 알람 1개를 유지한다(있으면 교체, 없으면 추가).
+
+        교체할 때는 기존 발생 기록을 지워 새 설정 기준으로 다시 판정한다.
+        단, created_at 은 지금 시각으로 새로 찍어 과거 occurrence 가
+        갑자기 울리지 않게 한다.
+        """
+        existing = self.get_alarm(alarm.event_id)
+        now = datetime.now()
+        if existing is not None:
+            self.conn.execute(
+                "UPDATE alarms SET alarm_time=?, repeat_type=?, start_date=?,"
+                " end_date=?, enabled=?, created_at=? WHERE id=?",
+                (_fmt_time(alarm.alarm_time), alarm.repeat_type,
+                 _fmt_date(alarm.start_date), _fmt_date(alarm.end_date),
+                 int(alarm.enabled), _fmt_dt(now), existing.id),
+            )
+            self.conn.execute("DELETE FROM alarm_fires WHERE alarm_id=?",
+                              (existing.id,))
+            self.conn.commit()
+            alarm.id = existing.id
+            alarm.created_at = now
+            return existing.id
+        cur = self.conn.execute(
+            "INSERT INTO alarms(event_id, alarm_time, repeat_type, start_date,"
+            " end_date, enabled, created_at) VALUES (?,?,?,?,?,?,?)",
+            (alarm.event_id, _fmt_time(alarm.alarm_time), alarm.repeat_type,
+             _fmt_date(alarm.start_date), _fmt_date(alarm.end_date),
+             int(alarm.enabled), _fmt_dt(now)),
+        )
+        self.conn.commit()
+        alarm.id = cur.lastrowid
+        alarm.created_at = now
+        return alarm.id
+
+    def get_alarm(self, event_id: int) -> Optional[Alarm]:
+        row = self.conn.execute(
+            "SELECT * FROM alarms WHERE event_id=? ORDER BY id LIMIT 1",
+            (event_id,)).fetchone()
+        return self._row_to_alarm(row) if row else None
+
+    def delete_alarm(self, event_id: int) -> None:
+        self.conn.execute("DELETE FROM alarms WHERE event_id=?", (event_id,))
+        self.conn.commit()
+
+    def list_alarms(self) -> list[Alarm]:
+        rows = self.conn.execute(
+            "SELECT alarms.* FROM alarms JOIN events"
+            " ON events.id = alarms.event_id"
+            " WHERE alarms.enabled=1 AND events.deleted_at IS NULL"
+        ).fetchall()
+        return [self._row_to_alarm(r) for r in rows]
+
+    @staticmethod
+    def _row_to_alarm(row: sqlite3.Row) -> Alarm:
+        return Alarm(
+            id=row["id"],
+            event_id=row["event_id"],
+            alarm_time=_parse_time(row["alarm_time"]),
+            repeat_type=row["repeat_type"],
+            start_date=_parse_date(row["start_date"]),
+            end_date=_parse_date(row["end_date"]),
+            enabled=bool(row["enabled"]),
+            created_at=_parse_dt(row["created_at"]),
+        )
+
+    # -- 알람 발생 기록 -------------------------------------------------------
+
+    def list_fires(self, alarm_id: int) -> list[AlarmFire]:
+        rows = self.conn.execute(
+            "SELECT * FROM alarm_fires WHERE alarm_id=?",
+            (alarm_id,)).fetchall()
+        return [
+            AlarmFire(
+                alarm_id=r["alarm_id"],
+                occurrence_date=_parse_date(r["occurrence_date"]),
+                fired_at=_parse_dt(r["fired_at"]),
+                snooze_until=_parse_dt(r["snooze_until"]),
+                acknowledged=bool(r["acknowledged"]),
+            )
+            for r in rows
+        ]
+
+    def record_fire(self, alarm_id: int, occurrence: date,
+                    now: datetime) -> None:
+        """알람이 울렸음을 기록한다. 스누즈 재알림이면 snooze 를 비운다."""
+        self.conn.execute(
+            "INSERT INTO alarm_fires(alarm_id, occurrence_date, fired_at)"
+            " VALUES (?,?,?)"
+            " ON CONFLICT(alarm_id, occurrence_date)"
+            " DO UPDATE SET fired_at=excluded.fired_at, snooze_until=NULL",
+            (alarm_id, _fmt_date(occurrence), _fmt_dt(now)),
+        )
+        self.conn.commit()
+
+    def snooze(self, alarm_id: int, occurrence: date,
+               minutes: int = 10) -> datetime:
+        until = datetime.now() + timedelta(minutes=minutes)
+        self.conn.execute(
+            "INSERT INTO alarm_fires(alarm_id, occurrence_date, snooze_until)"
+            " VALUES (?,?,?)"
+            " ON CONFLICT(alarm_id, occurrence_date)"
+            " DO UPDATE SET snooze_until=excluded.snooze_until,"
+            " acknowledged=0",
+            (alarm_id, _fmt_date(occurrence), _fmt_dt(until)),
+        )
+        self.conn.commit()
+        return until
+
+    def acknowledge(self, alarm_id: int, occurrence: date) -> None:
+        self.conn.execute(
+            "INSERT INTO alarm_fires(alarm_id, occurrence_date, acknowledged)"
+            " VALUES (?,?,1)"
+            " ON CONFLICT(alarm_id, occurrence_date)"
+            " DO UPDATE SET acknowledged=1, snooze_until=NULL",
+            (alarm_id, _fmt_date(occurrence)),
+        )
+        self.conn.commit()
+
+    def due_alarms(self, now: Optional[datetime] = None) -> list[tuple[Alarm, date]]:
+        """지금 울려야 하는 (알람, occurrence 날짜) 목록."""
+        now = now or datetime.now()
+        result = []
+        for alarm in self.list_alarms():
+            occurrence = due_occurrence(alarm, now, self.list_fires(alarm.id))
+            if occurrence is not None:
+                result.append((alarm, occurrence))
+        return result
