@@ -191,7 +191,8 @@ class SettingsDialog(QDialog):
         self.default_repeat_combo = QComboBox()
         for label, key in [("반복 없음", "none"), ("매일", "daily"),
                            ("평일만", "weekdays"), ("매주", "weekly"),
-                           ("매월", "monthly"), ("매년", "yearly")]:
+                           ("격주", "biweekly"), ("매월", "monthly"),
+                           ("매년", "yearly")]:
             self.default_repeat_combo.addItem(label, key)
         current_repeat = self.settings.value(
             "default_repeat", "daily", type=str)
@@ -202,8 +203,39 @@ class SettingsDialog(QDialog):
         self.alarm_default_check = self._check(
             "알람 기본 켜짐", "alarm_default_on", True)
         form.addRow("", self.alarm_default_check)
+        self.default_alarm_offset_combo = QComboBox()
+        for label, minutes in [("시작 정시", 0), ("시작 10분 전", 10),
+                               ("시작 30분 전", 30),
+                               ("시작 1시간 전", 60),
+                               ("시작 1일 전", 1440)]:
+            self.default_alarm_offset_combo.addItem(label, minutes)
+        current_offset = self.settings.value(
+            "default_alarm_offset", 0, type=int)
+        for i in range(self.default_alarm_offset_combo.count()):
+            if (self.default_alarm_offset_combo.itemData(i)
+                    == current_offset):
+                self.default_alarm_offset_combo.setCurrentIndex(i)
+        form.addRow("기본 알람 시점", self.default_alarm_offset_combo)
         form.addRow("", _hint(
-            "새 일정 시간과 알람 시각은 현재 시간 +10분이 기본입니다."))
+            "새 일정 시작 시간은 현재 시간 +10분, 알람은 위 시점이 "
+            "기본입니다. 일정 추가 창의 반복·알람 영역에서 "
+            "일정마다 바꿀 수 있습니다."))
+
+        # 일정 우클릭 동작
+        form.addRow(QLabel("<b>일정 우클릭</b>"))
+        self.right_click_combo = QComboBox()
+        for label, key in [("바로 수정 창 열기", "edit"),
+                           ("메뉴 열기 (삭제·복제·공유 등)", "menu")]:
+            self.right_click_combo.addItem(label, key)
+        current_right_click = self.settings.value(
+            "right_click_action", "edit", type=str)
+        for i in range(self.right_click_combo.count()):
+            if self.right_click_combo.itemData(i) == current_right_click:
+                self.right_click_combo.setCurrentIndex(i)
+        form.addRow("우클릭 동작", self.right_click_combo)
+        form.addRow("", _hint(
+            "달력 일정과 아래 일정 카드를 우클릭했을 때의 동작입니다. "
+            "메뉴를 고르면 삭제·복제·공유 등을 고를 수 있습니다."))
 
         # 공휴일
         holiday_row = QHBoxLayout()
@@ -402,6 +434,10 @@ class SettingsDialog(QDialog):
                    self.weather_city_edit.text().strip() or "대전")
         s.setValue("default_repeat",
                    self.default_repeat_combo.currentData())
+        s.setValue("default_alarm_offset",
+                   self.default_alarm_offset_combo.currentData())
+        s.setValue("right_click_action",
+                   self.right_click_combo.currentData())
         s.setValue("meeting_keywords",
                    self.meeting_keywords_edit.text().strip())
         s.setValue("category_rules",

@@ -1100,6 +1100,182 @@ def main():
           win.calendar.selected == today
           and win._last_seen_date == today)
 
+    print("[반복·알람 통합 영역과 기본값]")
+    # 기본 세팅: 반복 매일(기존 설정), 알람 켜짐 + 시작 정시
+    win.settings.setValue("default_repeat", "daily")
+    win.settings.setValue("alarm_default_on", True)
+    win.settings.remove("default_alarm_offset")
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("통합 영역 요약 표시 (매일 반복·시작 정시 알람)",
+          "매일 반복" in dlg.repeat_alarm_summary.text()
+          and "시작 정시 알람" in dlg.repeat_alarm_summary.text())
+    check("새 일정 알람 기본값 정시 오프셋",
+          dlg.alarm_check.isChecked()
+          and dlg.alarm_mode_offset.isChecked()
+          and dlg.offset_checks[0].isChecked()
+          and not dlg.offset_checks[10].isChecked())
+    built = dlg._build_alarms(today)
+    check("기본 알람이 정시 오프셋으로 저장됨",
+          len(built) == 1 and built[0].offset_minutes == 0)
+    # 요약이 선택 변경을 따라간다
+    dlg._set_preset("weekly")
+    dlg._on_preset_changed()
+    dlg.offset_checks[0].setChecked(False)
+    dlg.offset_checks[10].setChecked(True)
+    app.processEvents()
+    weekday_name = "월화수목금토일"[today.weekday()]
+    check("요약 문장 갱신 (매주 요일·10분 전)",
+          f"매주 {weekday_name}요일 반복"
+          in dlg.repeat_alarm_summary.text()
+          and "시작 10분 전 알람" in dlg.repeat_alarm_summary.text())
+    dlg.alarm_check.setChecked(False)
+    app.processEvents()
+    check("알람 끄면 요약에 알람 없음",
+          "알람 없음" in dlg.repeat_alarm_summary.text())
+    dlg.close()
+
+    print("[설정 기본값이 새 일정에 반영]")
+    sdlg = SettingsDialog(win.settings, parent=win)
+    sdlg.show()
+    app.processEvents()
+    for combo, value in (
+            (sdlg.default_repeat_combo, "monthly"),
+            (sdlg.default_alarm_offset_combo, 30),
+            (sdlg.right_click_combo, "menu")):
+        for i in range(combo.count()):
+            if combo.itemData(i) == value:
+                combo.setCurrentIndex(i)
+    sdlg._on_save()
+    app.processEvents()
+    check("설정 기본값 저장 (반복·알람 시점·우클릭)",
+          win.settings.value("default_repeat", "", type=str) == "monthly"
+          and win.settings.value(
+              "default_alarm_offset", -1, type=int) == 30
+          and win.settings.value(
+              "right_click_action", "", type=str) == "menu")
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("새 일정에 설정 기본값 적용 (매월·30분 전)",
+          dlg._preset_key() == "monthly"
+          and dlg.offset_checks[30].isChecked()
+          and not dlg.offset_checks[0].isChecked()
+          and "30분 전 알람" in dlg.repeat_alarm_summary.text())
+    dlg.close()
+    # 이후 시나리오를 위해 기본값 복원
+    win.settings.setValue("default_repeat", "daily")
+    win.settings.setValue("default_alarm_offset", 0)
+
+    print("[우클릭 바로 수정 / 메뉴 모드]")
+    win.calendar.select(today)
+    win.refresh()
+    app.processEvents()
+    _rc_id = store.add_event(Event(
+        id=None, title="우클릭 테스트", date=today,
+        start_time=time(18, 0), end_time=time(19, 0)))
+    win.refresh()
+    app.processEvents()
+    _edit_seen = []
+
+    def _edit_exec(self):
+        self.show()
+        app.processEvents()
+        _edit_seen.append(self.event.id if self.event else None)
+        return EventDialog.DialogCode.Rejected
+
+    win.settings.setValue("right_click_action", "edit")
+    win._last_context = (None, 0.0)
+    EventDialog.exec = _edit_exec
+    try:
+        win._event_context_menu(_rc_id, win.mapToGlobal(
+            win.rect().center()), occurrence=today)
+        app.processEvents()
+    finally:
+        EventDialog.exec = orig_event_exec
+    check("우클릭 기본 동작은 바로 수정 창",
+          _edit_seen == [_rc_id])
+    # 카드 우클릭도 같은 경로
+    _edit_seen.clear()
+    win._last_context = (None, 0.0)
+    _card = next(c for c in win.event_cards if c.event_id == _rc_id)
+    EventDialog.exec = _edit_exec
+    try:
+        _card.context_requested.emit(
+            _rc_id, win.mapToGlobal(win.rect().center()))
+        app.processEvents()
+    finally:
+        EventDialog.exec = orig_event_exec
+    check("일정 카드 우클릭도 바로 수정", _edit_seen == [_rc_id])
+    # 메뉴 모드에서는 기존 메뉴가 열린다
+    win.settings.setValue("right_click_action", "menu")
+    win._last_context = (None, 0.0)
+    _menu_exec_seen = []
+
+    class _FakeMenu:
+        def exec(self, pos):
+            _menu_exec_seen.append(pos)
+
+    _orig_build_menu = win._build_event_menu
+    win._build_event_menu = lambda eid, occ=None: (_FakeMenu(), {})
+    try:
+        win._event_context_menu(_rc_id, win.mapToGlobal(
+            win.rect().center()), occurrence=today)
+        app.processEvents()
+    finally:
+        win._build_event_menu = _orig_build_menu
+    check("메뉴 모드에서는 우클릭 메뉴 열림",
+          len(_menu_exec_seen) == 1 and not _edit_seen[1:])
+    win.settings.setValue("right_click_action", "edit")
+
+    print("[도움말]")
+    from help_dialog import HELP_SECTIONS, HelpDialog
+    check("도움말 목차 구성", len(HELP_SECTIONS) >= 8)
+    check("F1 도움말 액션 등록",
+          win.help_action.shortcut().toString() == "F1")
+    _orig_help_exec = HelpDialog.exec
+    _help_seen = {}
+
+    def _help_exec(self):
+        self.show()
+        app.processEvents()
+        _help_seen["toc"] = self.toc.count()
+        _help_seen["first"] = self.browser.toPlainText()
+        # 섹션 이동
+        self.toc.setCurrentRow(3)
+        app.processEvents()
+        _help_seen["repeat"] = self.browser.toPlainText()
+        # 검색
+        self.search_edit.setText("백업")
+        app.processEvents()
+        _help_seen["visible"] = [
+            self.toc.item(i).text() for i in range(self.toc.count())
+            if not self.toc.item(i).isHidden()]
+        _help_seen["status"] = self.status_label.text()
+        self.search_edit.setText("없는검색어xyz")
+        app.processEvents()
+        _help_seen["none"] = self.browser.toPlainText()
+        return HelpDialog.DialogCode.Accepted
+
+    HelpDialog.exec = _help_exec
+    try:
+        win.help_btn.click()
+        app.processEvents()
+    finally:
+        HelpDialog.exec = _orig_help_exec
+    check("도움말 버튼으로 열기·첫 섹션 표시",
+          _help_seen.get("toc") == len(HELP_SECTIONS)
+          and "처음 시작하기" in _help_seen.get("first", ""))
+    check("도움말 섹션 이동 (반복과 알람)",
+          "반복과 알람" in _help_seen.get("repeat", "")
+          and "정시" in _help_seen.get("repeat", ""))
+    check("도움말 검색 필터",
+          any("백업" in text for text in _help_seen.get("visible", []))
+          and "찾았습니다" in _help_seen.get("status", ""))
+    check("도움말 검색 결과 없음 안내",
+          "검색 결과 없음" in _help_seen.get("none", ""))
+
     print("[종료 경로]")
     win.mini.allow_close = True
     win._force_quit = True

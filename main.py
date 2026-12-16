@@ -92,6 +92,7 @@ from holidays import (
     load_cached_holidays,
     update_holiday_cache,
 )
+from help_dialog import HelpDialog
 from hotkeys import GlobalHotkeys, bring_to_front
 from ime import KoreanImeHelper
 from mini_calendar import MiniCalendar
@@ -455,6 +456,9 @@ class MainWindow(QMainWindow):
                                  dark=self.theme.dark)
         self.mini.add_requested.connect(self._add_event)
         self.mini.edit_requested.connect(self._edit_event_by_id)
+        self.mini.context_requested.connect(
+            lambda event_id, pos: self._event_context_menu(
+                event_id, pos))
         self.mini.visibility_changed.connect(
             lambda visible: self.settings.setValue(
                 "mini_visible", visible))
@@ -561,6 +565,10 @@ class MainWindow(QMainWindow):
         self.settings_btn.setToolTip("설정")
         self.settings_btn.clicked.connect(self._open_settings)
         row.addWidget(self.settings_btn)
+        self.help_btn = QPushButton("❓")
+        self.help_btn.setToolTip("도움말 (F1)")
+        self.help_btn.clicked.connect(self._open_help)
+        row.addWidget(self.help_btn)
 
         self._sync_view_buttons()
         self._update_natural_visibility()
@@ -641,6 +649,7 @@ class MainWindow(QMainWindow):
             ("휴지통", self._open_trash),
             ("미니 달력", self._toggle_mini),
             ("설정", self._open_settings),
+            ("도움말", self._open_help),
         ]:
             btn = QPushButton(label)
             btn.clicked.connect(handler)
@@ -708,9 +717,11 @@ class MainWindow(QMainWindow):
                       f" font-size:{pt + 5}pt;"
                       f" padding:{scaled(2, pt)}px;")
         icon_size = scaled(28 if narrow else 32, pt)
-        for btn in (self.search_btn, self.settings_btn):
+        for btn in (self.search_btn, self.settings_btn, self.help_btn):
             btn.setFixedSize(icon_size, icon_size)
             btn.setStyleSheet(icon_style)
+        # 아주 좁으면 도움말 아이콘은 숨긴다 (F1·메뉴·하단 버튼 유지)
+        self.help_btn.setVisible(not narrow)
 
         nav_size = scaled(28 if narrow else 32, pt)
         for btn in (self.prev_btn, self.next_btn):
@@ -1182,9 +1193,27 @@ class MainWindow(QMainWindow):
 
     def _event_context_menu(self, event_id: int, global_pos,
                             occurrence=None) -> None:
+        """일정 우클릭: 설정에 따라 바로 수정하거나 메뉴를 연다.
+
+        기본은 바로 수정. 설정 → 일반 → 우클릭 동작에서 메뉴로
+        바꾸면 삭제·복제·공유 등을 고르는 기존 메뉴가 열린다.
+        달력 라벨·일정 카드·미니 달력 목록이 모두 이 경로를 쓴다.
+        """
+        # 라벨은 우클릭 press와 contextMenu 이벤트를 모두 보낼 수
+        # 있어, 같은 일정의 연속 발화는 한 번만 처리한다.
+        now = datetime.now().timestamp()
+        last_id, last_at = getattr(self, "_last_context", (None, 0.0))
+        if last_id == event_id and now - last_at < 0.6:
+            return
+        self._last_context = (event_id, now)
         self._selected_event_id_value = event_id
         for card in self.event_cards:
             card.set_selected(card.event_id == event_id)
+        action = self.settings.value(
+            "right_click_action", "edit", type=str)
+        if action != "menu":
+            self._edit_event_by_id(event_id)
+            return
         menu, _actions = self._build_event_menu(event_id, occurrence)
         menu.exec(global_pos)
 
@@ -1463,6 +1492,11 @@ class MainWindow(QMainWindow):
         dialog.exec()
         if dialog.changed:
             self.refresh()
+
+    def _open_help(self) -> None:
+        dialog = HelpDialog(parent=self, font_pt=self.font_pt)
+        self.help_dialog = dialog
+        dialog.exec()
 
     def _open_settings(self) -> None:
         last_updated = (self.holiday_cache.updated_at
@@ -1981,6 +2015,11 @@ class MainWindow(QMainWindow):
         settings_action = QAction("설정 (폰트·단축키·스마트 기능)", self)
         settings_action.triggered.connect(self._open_settings)
         menu.addAction(settings_action)
+
+        self.help_action = QAction("도움말", self)
+        self.help_action.setShortcut("F1")
+        self.help_action.triggered.connect(self._open_help)
+        menu.addAction(self.help_action)
 
         search_action = QAction("일정 검색", self)
         search_action.setShortcut("Ctrl+F")
