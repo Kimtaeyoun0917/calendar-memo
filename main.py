@@ -13,7 +13,15 @@ import threading
 from datetime import date, time
 from pathlib import Path
 
-from PyQt6.QtCore import QRectF, QSettings, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import (
+    QByteArray,
+    QProcess,
+    QRectF,
+    QSettings,
+    QTimer,
+    Qt,
+    pyqtSignal,
+)
 from PyQt6.QtGui import (
     QAction,
     QColor,
@@ -45,11 +53,28 @@ from PyQt6.QtWidgets import (
 
 from alarm import AlarmScheduler
 from autostart import MINIMIZED_ARG, set_autostart
+from backup import (
+    PENDING_SETTINGS_NAME,
+    BackupError,
+    apply_settings,
+    build_full_backup_exe,
+    create_backup_zip,
+    current_app_exe,
+    decode_settings,
+    inspect_backup,
+    restore_backup,
+)
 from calendar_widget import CalendarWidget
-from db import Event, Store, event_from_dict, event_to_dict, is_repeating, \
-    next_occurrence
+from db import Alarm, Event, Store, default_data_dir, \
+    event_from_dict, \
+    event_to_dict, is_repeating, next_occurrence
 from event_dialog import EventDialog
-from extra_dialogs import SearchDialog, SettingsDialog, TrashDialog
+from extra_dialogs import (
+    EventDetailDialog,
+    SearchDialog,
+    SettingsDialog,
+    TrashDialog,
+)
 from holidays import (
     HolidayCache,
     apply_fetched_holidays,
@@ -217,6 +242,47 @@ class EventCard(QFrame):
         event.accept()
 
 
+def gather_settings(settings: QSettings) -> dict:
+    """QSettings 전체를 백업 가능한 dict로 모은다."""
+    result = {}
+    for key in settings.allKeys():
+        value = settings.value(key)
+        if isinstance(value, QByteArray):
+            value = bytes(value)
+        result[key] = value
+    return result
+
+
+def apply_pending_settings(settings: QSettings,
+                           data_dirs) -> bool:
+    """통째로 백업 설치가 남긴 pending_settings.json을 적용한다.
+
+    설치 스크립트는 데이터 폴더에 설정 파일을 남기고, 앱이 첫 실행 때
+    읽어 QSettings에 적용한 뒤 지운다. 적용했으면 True.
+    """
+    import json as _json
+
+    for folder in data_dirs:
+        if not folder:
+            continue
+        pending = Path(folder) / PENDING_SETTINGS_NAME
+        if not pending.is_file():
+            continue
+        try:
+            decoded = decode_settings(_json.loads(
+                pending.read_text(encoding="utf-8")))
+        except (OSError, ValueError, BackupError):
+            return False
+        # 설치 복원은 기본 데이터 폴더로 이뤄지므로 data_dir은 지운다.
+        apply_settings(settings, decoded, data_dir_value=None)
+        try:
+            pending.unlink()
+        except OSError:
+            pass
+        return True
+    return False
+
+
 class MainWindow(QMainWindow):
     holiday_update_done = pyqtSignal(object)
     weather_update_done = pyqtSignal(object)
@@ -252,6 +318,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("달력 메모")
         self.setWindowIcon(make_app_icon())
         self.resize(980, 900)
+        # 상단 한 줄이 압축 모드로 줄어들 수 있게 최소 너비를 낮게 잡는다
+        self.setMinimumWidth(scaled(470, self.font_pt))
 
         # 달력을 먼저 만든다. 제목/하단 바가 버튼 연결 시
         # self.calendar를 즉시 참조하므로 순서가 바뀌면 안 된다.
@@ -269,8 +337,7 @@ class MainWindow(QMainWindow):
         central = QWidget()
         root = QVBoxLayout(central)
         self.root_layout = root
-        root.addLayout(self._build_top_bar())
-        root.addLayout(self._build_title_row())
+        root.addLayout(self._build_header_row())
 
         # 달력(위) / 해당 일 일정(아래) 높이 조절 스플리터
         # 가운데 그립을 드래그해 높이를 조절한다.
@@ -345,6 +412,13 @@ class MainWindow(QMainWindow):
         self.calendar.hour_double_clicked.connect(
             self._add_event_at_hour)
         self.calendar.range_changed.connect(self.refresh)
+        self.calendar.event_clicked.connect(self._show_event_detail)
+        self.calendar.event_double_clicked.connect(
+            lambda event_id, _day: self._edit_event_by_id(event_id))
+        self.calendar.event_context_requested.connect(
+            lambda event_id, day, pos:
+            self._event_context_menu(event_id, pos, occurrence=day))
+        self.calendar.event_dropped.connect(self._move_event)
 
         self.mini = MiniCalendar(store, self.settings,
                                  font_pt=self.font_pt,
@@ -391,35 +465,35 @@ class MainWindow(QMainWindow):
 
     # -- 상단/제목/하단 바 -----------------------------------------------------
 
-    def _build_top_bar(self) -> QHBoxLayout:
-        bar = QHBoxLayout()
-        self.app_title = QLabel("📅 MY CALENDAR")
-        bar.addWidget(self.app_title)
-        bar.addStretch(1)
+    def _build_header_row(self) -> QHBoxLayout:
+        """상단 한 줄: 연월 제목 · 자연어 입력 · 보기 전환 ·
+        이전/다음/오늘 · 검색/설정."""
+        row = QHBoxLayout()
+        self.header_layout = row
+        self._header_compact = False
+        self._header_narrow = False
+
+        self.app_title = QLabel("📅")
+        self.app_title.setToolTip("달력 메모")
+        row.addWidget(self.app_title)
+
+        self.month_title = QLabel("")
+        self.month_title.setWordWrap(False)
+        self.month_title.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.month_title)
 
         self.natural_edit = QLineEdit()
         self.natural_edit.setPlaceholderText(
             "자연어 등록: 금요일 오후 3시 병원")
+        self.natural_edit.setToolTip(
+            "자연어로 일정 등록 (예: 금요일 오후 3시 병원)")
         self.natural_edit.returnPressed.connect(self._natural_add)
-        bar.addWidget(self.natural_edit)
-        self.natural_edit.setVisible(self.settings.value(
-            "opt_natural_input", True, type=bool))
-
-        self.search_btn = QPushButton("🔍")
-        self.search_btn.setToolTip("일정 검색 (Ctrl+F)")
-        self.search_btn.clicked.connect(self._open_search)
-        bar.addWidget(self.search_btn)
-        self.settings_btn = QPushButton("⚙")
-        self.settings_btn.setToolTip("설정")
-        self.settings_btn.clicked.connect(self._open_settings)
-        bar.addWidget(self.settings_btn)
-        return bar
-
-    def _build_title_row(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        self.month_title = QLabel("")
-        row.addWidget(self.month_title)
-        row.addStretch(1)
+        self.natural_edit.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._natural_enabled = self.settings.value(
+            "opt_natural_input", True, type=bool)
+        row.addWidget(self.natural_edit, stretch=1)
 
         self.view_buttons = {}
         for label, mode in [("월간", "month"), ("주간", "week"),
@@ -432,7 +506,9 @@ class MainWindow(QMainWindow):
             row.addWidget(btn)
 
         self.prev_btn = QPushButton("‹")
+        self.prev_btn.setToolTip("이전")
         self.next_btn = QPushButton("›")
+        self.next_btn.setToolTip("다음")
         for btn, delta in ((self.prev_btn, -1), (self.next_btn, 1)):
             btn.clicked.connect(
                 lambda _checked=False, d=delta: self.calendar.move(d))
@@ -441,8 +517,39 @@ class MainWindow(QMainWindow):
         self.today_btn = QPushButton("오늘")
         self.today_btn.clicked.connect(self.calendar.go_today)
         row.addWidget(self.today_btn)
+
+        self.search_btn = QPushButton("🔍")
+        self.search_btn.setToolTip("일정 검색 (Ctrl+F)")
+        self.search_btn.clicked.connect(self._open_search)
+        row.addWidget(self.search_btn)
+        self.settings_btn = QPushButton("⚙")
+        self.settings_btn.setToolTip("설정")
+        self.settings_btn.clicked.connect(self._open_settings)
+        row.addWidget(self.settings_btn)
+
         self._sync_view_buttons()
+        self._update_natural_visibility()
         return row
+
+    def _update_natural_visibility(self) -> None:
+        """자연어 입력창 표시: 옵션 + 아주 좁은 창에서는 숨긴다."""
+        if not hasattr(self, "natural_edit"):
+            return
+        narrow = self.width() < scaled(620, self.font_pt)
+        self.natural_edit.setVisible(
+            getattr(self, "_natural_enabled", True) and not narrow)
+
+    def _update_header_compact(self) -> None:
+        """창 너비에 따라 상단 한 줄을 압축 모드로 전환한다."""
+        compact = self.width() < scaled(840, self.font_pt)
+        narrow = self.width() < scaled(620, self.font_pt)
+        if (compact != getattr(self, "_header_compact", False)
+                or narrow != getattr(self, "_header_narrow", False)):
+            self._header_compact = compact
+            self._header_narrow = narrow
+            if hasattr(self, "month_title"):
+                self._style_chrome()
+        self._update_natural_visibility()
 
     def _sync_view_buttons(self) -> None:
         if not hasattr(self, "view_buttons"):
@@ -452,10 +559,22 @@ class MainWindow(QMainWindow):
             self.settings.value("view_mode", "month", type=str)
         theme = self.theme
         radius = scaled(8, self.font_pt)
-        pad = (f"padding:{scaled(6, self.font_pt)}px"
-               f" {scaled(12, self.font_pt)}px;")
+        if getattr(self, "_header_compact", False):
+            pad = (f"padding:{scaled(4, self.font_pt)}px"
+                   f" {scaled(7, self.font_pt)}px;"
+                   f" font-size:{self.font_pt + 1}pt;")
+        else:
+            pad = (f"padding:{scaled(6, self.font_pt)}px"
+                   f" {scaled(10, self.font_pt)}px;"
+                   f" font-size:{self.font_pt + 1}pt;")
         for key, btn in self.view_buttons.items():
             btn.setChecked(key == mode)
+            if getattr(self, "_header_narrow", False):
+                btn.setFixedWidth(scaled(38, self.font_pt))
+            elif getattr(self, "_header_compact", False):
+                btn.setFixedWidth(scaled(44, self.font_pt))
+            else:
+                btn.setFixedWidth(scaled(52, self.font_pt))
             btn.setStyleSheet(
                 f"background:{theme.accent}; color:{theme.on_accent};"
                 f" font-weight:bold; border:none;"
@@ -473,6 +592,10 @@ class MainWindow(QMainWindow):
 
     def _update_title(self) -> None:
         self.month_title.setText(self.calendar.title_text())
+        from PyQt6.QtGui import QFontMetrics
+        self.month_title.setMinimumWidth(
+            QFontMetrics(self.month_title.font()).horizontalAdvance(
+                self.month_title.text()) + scaled(6, self.font_pt))
 
     def _build_bottom_bar(self) -> QHBoxLayout:
         bar = QHBoxLayout()
@@ -514,28 +637,47 @@ class MainWindow(QMainWindow):
             margin_h, margin_v, margin_h, margin_v)
         self.root_layout.setSpacing(scaled(8, pt))
 
+        compact = getattr(self, "_header_compact", False)
+        narrow = getattr(self, "_header_narrow", False)
+        self.app_title.setVisible(not narrow)
+        if hasattr(self, "header_layout"):
+            self.header_layout.setSpacing(scaled(5 if compact else 7, pt))
         title_font = QFont()
         title_font.setPointSize(pt + 5)
         title_font.setBold(True)
         self.app_title.setFont(title_font)
+        self.app_title.setFixedWidth(scaled(28, pt))
         month_font = QFont()
-        month_font.setPointSize(pt + 12)
+        month_font.setPointSize(
+            pt + (4 if narrow else 6 if compact else 9))
         month_font.setBold(True)
         self.month_title.setFont(month_font)
+        # 연월 제목이 자연어 입력창에 밀려 잘리지 않게 최소 너비 확보
+        from PyQt6.QtGui import QFontMetrics
+        self.month_title.setMinimumWidth(
+            QFontMetrics(month_font).horizontalAdvance(
+                self.month_title.text() or "2026년 12월") + scaled(6, pt))
         day_font = QFont()
         day_font.setPointSize(pt + 6)
         day_font.setBold(True)
         self.day_title.setFont(day_font)
         self.day_subtitle.setStyleSheet(f"color:{theme.muted};")
 
-        self.natural_edit.setMinimumWidth(scaled(150, pt))
+        self.natural_edit.setMinimumWidth(scaled(70, pt))
+        self.natural_edit.setMaximumWidth(
+            scaled(190 if compact else 320, pt))
+        natural_font = QFont()
+        natural_font.setPointSize(pt + 1)
+        self.natural_edit.setFont(natural_font)
         icon_style = (f"border:none; background:transparent;"
-                      f" font-size:{pt + 6}pt;"
-                      f" padding:{scaled(4, pt)}px;")
-        self.search_btn.setStyleSheet(icon_style)
-        self.settings_btn.setStyleSheet(icon_style)
+                      f" font-size:{pt + 5}pt;"
+                      f" padding:{scaled(2, pt)}px;")
+        icon_size = scaled(28 if narrow else 32, pt)
+        for btn in (self.search_btn, self.settings_btn):
+            btn.setFixedSize(icon_size, icon_size)
+            btn.setStyleSheet(icon_style)
 
-        nav_size = scaled(36, pt)
+        nav_size = scaled(28 if narrow else 32, pt)
         for btn in (self.prev_btn, self.next_btn):
             btn.setFixedSize(nav_size, nav_size)
             btn.setStyleSheet(
@@ -546,14 +688,19 @@ class MainWindow(QMainWindow):
             f"background:{theme.accent}; color:{theme.on_accent};"
             f" font-weight:bold; border:none;"
             f" border-radius:{scaled(8, pt)}px;"
-            f" padding:{scaled(8, pt)}px {scaled(16, pt)}px;")
+            f" font-size:{pt + 1}pt;"
+            f" padding:{scaled(5 if narrow else 6, pt)}px"
+            f" {scaled(8 if narrow else 12, pt)}px;")
         self._sync_view_buttons()
+        self._update_natural_visibility()
 
         for btn in self.bottom_buttons:
             btn.setStyleSheet(
                 f"border:none; background:transparent;"
-                f" color:{theme.muted}; font-size:{pt + 1}pt;"
-                f" padding:{scaled(6, pt)}px {scaled(10, pt)}px;")
+                f" color:{theme.muted};"
+                f" font-size:{pt if narrow else pt + 1}pt;"
+                f" padding:{scaled(4 if narrow else 6, pt)}px"
+                f" {scaled(5 if narrow else 10, pt)}px;")
         # 일정 접기/펼치기 버튼은 눈에 띄게 강조색 버튼으로
         toggle_style = (
             f"background:{theme.accent}; color:{theme.on_accent};"
@@ -564,7 +711,7 @@ class MainWindow(QMainWindow):
         self.panel_toggle_btn.setStyleSheet(toggle_style)
         if hasattr(self, "collapse_btn"):
             self.collapse_btn.setStyleSheet(toggle_style)
-        add_size = scaled(52, pt)
+        add_size = scaled(44 if narrow else 52, pt)
         self.add_btn.setFixedSize(add_size, add_size)
         self.add_btn.setStyleSheet(
             f"background:{theme.accent}; color:{theme.on_accent};"
@@ -691,6 +838,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
+        if hasattr(self, "header_layout"):
+            self._update_header_compact()
         if hasattr(self, "event_scroll"):
             self._relayout_cards()
 
@@ -932,23 +1081,240 @@ class MainWindow(QMainWindow):
     def _selected_event_id(self):
         return self._selected_event_id_value
 
-    def _event_context_menu(self, event_id: int, global_pos) -> None:
-        self._select_card(event_id)
+    def _build_event_menu(self, event_id: int, occurrence=None):
+        """일정 우클릭 메뉴 (달력 라벨·일정 카드 공용)."""
+        if occurrence is None:
+            occurrence = self.calendar.selected
         menu = QMenu(self)
-        edit_action = menu.addAction("수정")
-        share_html_action = menu.addAction("공유 HTML 내보내기 (첨부 포함)")
-        share_text_action = menu.addAction("텍스트 요약 복사")
+        actions = {}
+        actions["open"] = menu.addAction("열기 (상세 보기)")
+        actions["open"].triggered.connect(
+            lambda: self._show_event_detail(event_id, occurrence))
+        actions["edit"] = menu.addAction("수정")
+        actions["edit"].triggered.connect(
+            lambda: self._edit_event_by_id(event_id))
+        actions["duplicate"] = menu.addAction("복제")
+        actions["duplicate"].triggered.connect(
+            lambda: self._duplicate_event(event_id, occurrence))
         menu.addSeparator()
-        delete_action = menu.addAction("삭제 (휴지통으로)")
-        chosen = menu.exec(global_pos)
-        if chosen is edit_action:
+        actions["share_html"] = menu.addAction(
+            "공유 HTML 내보내기 (첨부 포함)")
+        actions["share_html"].triggered.connect(
+            lambda: self._share_event_html(event_id))
+        actions["share_text"] = menu.addAction("텍스트 요약 복사")
+        actions["share_text"].triggered.connect(
+            lambda: self._share_event_text(event_id))
+        alarms = self.store.get_alarms(event_id)
+        alarm_on = any(a.enabled for a in alarms)
+        actions["alarm"] = menu.addAction(
+            "알람 끄기" if alarm_on else "알람 켜기")
+        actions["alarm"].triggered.connect(
+            lambda: self._toggle_event_alarms(event_id))
+        menu.addSeparator()
+        actions["delete"] = menu.addAction("삭제 (휴지통으로)")
+        actions["delete"].triggered.connect(
+            lambda: self._delete_event_by_id(event_id))
+        return menu, actions
+
+    def _event_context_menu(self, event_id: int, global_pos,
+                            occurrence=None) -> None:
+        self._selected_event_id_value = event_id
+        for card in self.event_cards:
+            card.set_selected(card.event_id == event_id)
+        menu, _actions = self._build_event_menu(event_id, occurrence)
+        menu.exec(global_pos)
+
+    def _show_event_detail(self, event_id: int, occurrence=None) -> None:
+        event = self.store.get_event(event_id)
+        if event is None or event.deleted_at is not None:
+            return
+        if occurrence is None:
+            occurrence = event.date
+        self.calendar.select(occurrence, emit=False)
+        self._on_date_selected(occurrence)
+        self._select_card(event_id)
+        dialog = EventDetailDialog(
+            event, occurrence, self.store.list_attachments(event_id),
+            self.store.attachment_path,
+            alarms_enabled=any(
+                a.enabled for a in self.store.get_alarms(event_id)),
+            parent=self)
+        if dialog.exec() != EventDetailDialog.DialogCode.Accepted:
+            return
+        if dialog.action == "edit":
             self._edit_event_by_id(event_id)
-        elif chosen is share_html_action:
+        elif dialog.action == "duplicate":
+            self._duplicate_event(event_id, occurrence)
+        elif dialog.action == "share":
             self._share_event_html(event_id)
-        elif chosen is share_text_action:
-            self._share_event_text(event_id)
-        elif chosen is delete_action:
-            self._delete_selected()
+        elif dialog.action == "delete":
+            self._delete_event_by_id(event_id)
+
+    def _delete_event_by_id(self, event_id: int) -> None:
+        self._selected_event_id_value = event_id
+        self._delete_selected()
+
+    def _copy_event(self, event: Event, target_date,
+                    target_time=None, keep_repeat: bool = False) -> int:
+        """일정을 복제한다 (첨부·알람 포함). 새 일정 id 반환."""
+        from dataclasses import replace as _replace
+        start, end = event.start_time, event.end_time
+        if target_time is not None and start is not None:
+            start, end = self._shift_times(start, end, target_time)
+        copied = _replace(
+            event, id=None, date=target_date, start_time=start,
+            end_time=end, deleted_at=None,
+            repeat_type=event.repeat_type if keep_repeat else "none",
+            repeat_until=event.repeat_until if keep_repeat else None,
+            repeat_rule=event.repeat_rule if keep_repeat else None)
+        new_id = self.store.add_event(copied)
+        for att in self.store.list_attachments(event.id):
+            source = self.store.attachment_path(att)
+            if source.is_file():
+                self.store.add_attachment(new_id, source, att.filename)
+        alarms = [self._copy_alarm(a, target_date)
+                  for a in self.store.get_alarms(event.id)]
+        if alarms:
+            self.store.set_alarms(new_id, alarms)
+        return new_id
+
+    @staticmethod
+    def _copy_alarm(alarm: Alarm, target_date) -> Alarm:
+        from dataclasses import replace as _replace
+        copied = _replace(alarm, id=None, created_at=None)
+        if copied.repeat_type == "once":
+            copied.start_date = target_date
+            copied.end_date = None
+        return copied
+
+    @staticmethod
+    def _shift_times(start, end, new_start):
+        """시작 시각을 바꾸고 종료 시각은 길이만큼 함께 옮긴다."""
+        if end is None:
+            return new_start, None
+        duration = (end.hour * 60 + end.minute) - \
+            (start.hour * 60 + start.minute)
+        end_minutes = new_start.hour * 60 + new_start.minute + duration
+        if duration <= 0 or end_minutes >= 24 * 60:
+            return new_start, None
+        return new_start, time(end_minutes // 60, end_minutes % 60)
+
+    def _duplicate_event(self, event_id: int, occurrence=None) -> None:
+        event = self.store.get_event(event_id)
+        if event is None or event.deleted_at is not None:
+            return
+        target = occurrence or event.date
+        new_id = self._copy_event(event, target)
+        copied = self.store.get_event(new_id)
+        if copied is not None and not copied.title.endswith("(복제)"):
+            copied.title = f"{copied.title} (복제)"
+            self.store.update_event(copied)
+        self.calendar.select(target, emit=False)
+        self.refresh()
+        self._select_card(new_id)
+
+    def _toggle_event_alarms(self, event_id: int) -> None:
+        event = self.store.get_event(event_id)
+        if event is None:
+            return
+        alarms = self.store.get_alarms(event_id)
+        if not alarms:
+            # 알람이 없으면 시작 10분 전(종일이면 오전 9시) 알람을 만든다
+            if event.start_time and not event.all_day:
+                alarms = [Alarm(
+                    id=None, event_id=event_id,
+                    alarm_time=event.start_time, repeat_type="once",
+                    start_date=event.date, offset_minutes=10)]
+            else:
+                alarms = [Alarm(
+                    id=None, event_id=event_id, alarm_time=time(9, 0),
+                    repeat_type="once", start_date=event.date)]
+        else:
+            turn_on = not any(a.enabled for a in alarms)
+            for alarm in alarms:
+                alarm.enabled = turn_on
+        self.store.set_alarms(event_id, alarms)
+        self.refresh()
+
+    def _ask_repeat_move(self, event, occurrence, target_date):
+        """반복 일정 이동 방식 묻기: "all" | "one" | None(취소)."""
+        box = QMessageBox(self)
+        box.setWindowTitle("반복 일정 이동")
+        box.setText(
+            f"'{event.title}'은(는) 반복 일정입니다.\n"
+            f"{occurrence} 회차를 {target_date}(으)로 옮깁니다.")
+        box.setInformativeText(
+            "전체 반복을 옮기면 모든 회차가 함께 이동합니다.\n"
+            "이 회차만 옮기면 해당 날짜에 별도 일정으로 복제되고 "
+            "원래 회차는 그대로 남습니다.")
+        all_btn = box.addButton(
+            "전체 반복 이동", QMessageBox.ButtonRole.AcceptRole)
+        one_btn = box.addButton(
+            "이 회차만 복제해 이동", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is all_btn:
+            return "all"
+        if clicked is one_btn:
+            return "one"
+        return None
+
+    def _move_event(self, event_id: int, occurrence, target_date,
+                    target_time=None) -> None:
+        """드래그로 일정을 다른 날짜(일간 보기에서는 시간)로 옮긴다."""
+        event = self.store.get_event(event_id)
+        if event is None or event.deleted_at is not None:
+            return
+        if target_date == occurrence and target_time is None:
+            return
+        if target_time is not None and event.start_time == target_time \
+                and target_date == occurrence:
+            return
+
+        if is_repeating(event):
+            choice = self._ask_repeat_move(event, occurrence, target_date)
+            if choice == "one":
+                new_id = self._copy_event(
+                    event, target_date, target_time)
+                self.calendar.select(target_date, emit=False)
+                self.refresh()
+                self._select_card(new_id)
+                return
+            if choice != "all":
+                return
+            delta = target_date - occurrence
+            event.date = event.date + delta
+            if event.repeat_until:
+                event.repeat_until = event.repeat_until + delta
+            if event.repeat_rule and \
+                    event.repeat_rule.get("until"):
+                from datetime import date as _date
+                until = _date.fromisoformat(event.repeat_rule["until"])
+                event.repeat_rule = dict(
+                    event.repeat_rule,
+                    until=(until + delta).isoformat())
+            alarms = []
+            for alarm in self.store.get_alarms(event_id):
+                copied = self._copy_alarm(alarm, alarm.start_date)
+                if copied.start_date:
+                    copied.start_date = copied.start_date + delta
+                if copied.end_date:
+                    copied.end_date = copied.end_date + delta
+                alarms.append(copied)
+        else:
+            event.date = target_date
+            if target_time is not None and event.start_time is not None:
+                event.start_time, event.end_time = self._shift_times(
+                    event.start_time, event.end_time, target_time)
+            alarms = [self._copy_alarm(a, target_date)
+                      for a in self.store.get_alarms(event_id)]
+        self.store.update_event(event)
+        if alarms:
+            self.store.set_alarms(event_id, alarms)
+        self.calendar.select(target_date, emit=False)
+        self.refresh()
+        self._select_card(event_id)
 
     def _share_event_html(self, event_id: int) -> None:
         event = self.store.get_event(event_id)
@@ -1047,6 +1413,9 @@ class MainWindow(QMainWindow):
                 self._start_holiday_update(
                     manual=True, done_callback=done),
             current_data_dir=str(self.store.data_dir),
+            backup_callback=self._backup,
+            restore_callback=self._restore_backup,
+            full_backup_callback=self._full_backup,
         )
         if dialog.exec() != SettingsDialog.DialogCode.Accepted:
             return
@@ -1069,8 +1438,9 @@ class MainWindow(QMainWindow):
                 "opt_show_count", True, type=bool),
             show_weather=self.settings.value(
                 "opt_weather", True, type=bool))
-        self.natural_edit.setVisible(self.settings.value(
-            "opt_natural_input", True, type=bool))
+        self._natural_enabled = self.settings.value(
+            "opt_natural_input", True, type=bool)
+        self._update_natural_visibility()
         new_city = self.settings.value("weather_city", DEFAULT_CITY,
                                        type=str)
         if new_city != old_city:
@@ -1085,20 +1455,137 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _backup(self) -> None:
-        default = f"CalendarMemo-backup-{date.today():%Y%m%d}.zip"
+        default = f"CalendarMemo-백업-{date.today():%Y%m%d}.zip"
         path, _ = QFileDialog.getSaveFileName(
-            self, "백업 내보내기", default, "zip 파일 (*.zip)")
+            self, "데이터 백업", default, "zip 파일 (*.zip)")
         if not path:
             return
         try:
-            self.store.backup_zip(Path(path))
+            info = create_backup_zip(
+                self.store, Path(path),
+                settings=gather_settings(self.settings))
         except OSError as exc:
             QMessageBox.warning(
                 self, "백업 실패", f"백업을 만들지 못했습니다.\n{exc}")
             return
         QMessageBox.information(
             self, "백업 완료",
-            f"DB와 첨부파일을 백업했습니다.\n{path}")
+            f"일정 {info.event_count}개, 첨부파일 "
+            f"{info.attachment_count}개, 설정과 공휴일 캐시를 "
+            f"백업했습니다.\n{path}")
+
+    def _restore_backup(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "백업에서 복원", "", "백업 파일 (*.zip)")
+        if not path:
+            return
+        try:
+            info = inspect_backup(Path(path))
+        except BackupError as exc:
+            QMessageBox.warning(self, "복원할 수 없습니다", str(exc))
+            return
+        answer = QMessageBox.question(
+            self, "백업에서 복원",
+            f"{info.summary()}\n\n"
+            "현재 일정·첨부파일·설정을 이 백업 내용으로 덮어쓸까요?\n"
+            "복원 직전 현재 데이터는 자동 백업본으로 남겨 두어 "
+            "되돌릴 수 있습니다.\n"
+            "복원 후 프로그램이 다시 시작됩니다.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = restore_backup(
+                self.store, Path(path),
+                current_settings=gather_settings(self.settings))
+        except (BackupError, OSError) as exc:
+            QMessageBox.warning(
+                self, "복원 실패", f"복원하지 못했습니다.\n{exc}")
+            self.refresh()
+            return
+        if result.settings is not None:
+            # 데이터 폴더는 현재 폴더를 유지한다 (복원한 데이터가
+            # 바로 보이도록). 기본 폴더면 설정을 비운다.
+            current = str(self.store.data_dir)
+            apply_settings(
+                self.settings, result.settings,
+                data_dir_value=None
+                if Path(current) == default_data_dir() else current)
+        self.holiday_cache = load_cached_holidays(
+            self.holiday_cache_file)
+        self.refresh()
+        QMessageBox.information(
+            self, "복원 완료",
+            f"일정 {result.info.event_count}개를 복원했습니다.\n"
+            f"복원 전 데이터 자동 백업: {result.auto_backup_path}\n"
+            "설정을 모두 적용하기 위해 프로그램을 다시 시작합니다.")
+        self._restart_app()
+
+    def _full_backup(self) -> None:
+        if current_app_exe() is None:
+            answer = QMessageBox.question(
+                self, "통째로 백업",
+                "통째로 백업(설치 exe)은 exe로 실행 중일 때만 "
+                "만들 수 있습니다.\n"
+                "지금은 개발 모드(python main.py)라 프로그램 파일이 "
+                "없습니다.\n\n대신 데이터 백업(zip)을 만들까요?")
+            if answer == QMessageBox.StandardButton.Yes:
+                self._backup()
+            return
+        default = f"CalendarMemo-백업-{date.today():%Y%m%d}.exe"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "통째로 백업 (설치 exe 만들기)", default,
+            "실행 파일 (*.exe)")
+        if not path:
+            return
+        if not path.lower().endswith(".exe"):
+            path += ".exe"
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = build_full_backup_exe(
+                self.store, Path(path),
+                settings=gather_settings(self.settings))
+        except (BackupError, OSError) as exc:
+            QMessageBox.warning(
+                self, "통째로 백업 실패",
+                f"백업을 만들지 못했습니다.\n{exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if result.method == "iexpress":
+            QMessageBox.information(
+                self, "통째로 백업 완료",
+                "프로그램과 일정·첨부파일·설정을 설치 exe 하나로 "
+                f"백업했습니다.\n{result.path}\n\n"
+                "다른 컴퓨터에서 이 exe를 실행하면 자동 설치되면서 "
+                "데이터까지 복원됩니다.\n"
+                "서명이 없는 파일이라 SmartScreen 경고가 뜨면 "
+                "\"추가 정보\" → \"실행\"을 누르세요.")
+        else:
+            QMessageBox.warning(
+                self, "통째로 백업 (zip으로 대체)",
+                f"{result.reason}\n"
+                "대신 프로그램+데이터+설치 스크립트가 든 zip으로 "
+                f"백업했습니다.\n{result.path}\n\n"
+                "다른 컴퓨터에서 압축을 풀고 '설치-복원.bat'을 "
+                "실행하면 설치와 복원이 진행됩니다.")
+
+    def _restart_app(self) -> None:
+        """복원 후 설정을 모두 적용하기 위해 앱을 다시 시작한다."""
+        if getattr(sys, "frozen", False):
+            program, args = sys.executable, sys.argv[1:]
+        else:
+            program, args = sys.executable, sys.argv
+        started = QProcess.startDetached(program, args)
+        if not started:
+            QMessageBox.warning(
+                self, "다시 시작 필요",
+                "자동으로 다시 시작하지 못했습니다. "
+                "프로그램을 종료했다가 다시 실행해 주세요.")
+            return
+        self._force_quit = True
+        self.mini.allow_close = True
+        self.hotkeys.unregister_all()
+        QApplication.quit()
 
     def _export_ics(self) -> None:
         events = self.store.list_all_events()
@@ -1341,9 +1828,16 @@ class MainWindow(QMainWindow):
         menu.addAction(import_action)
         menu.addSeparator()
 
-        backup_action = QAction("백업 내보내기 (zip)", self)
-        backup_action.triggered.connect(self._backup)
-        menu.addAction(backup_action)
+        self.backup_action = QAction("데이터 백업 (zip)", self)
+        self.backup_action.triggered.connect(self._backup)
+        menu.addAction(self.backup_action)
+        self.restore_action = QAction("백업에서 복원", self)
+        self.restore_action.triggered.connect(self._restore_backup)
+        menu.addAction(self.restore_action)
+        self.full_backup_action = QAction(
+            "통째로 백업 (설치 exe 만들기)", self)
+        self.full_backup_action.triggered.connect(self._full_backup)
+        menu.addAction(self.full_backup_action)
 
         data_action = QAction("데이터 폴더 열기", self)
         data_action.triggered.connect(self._open_data_dir)
@@ -1484,6 +1978,11 @@ def main() -> int:
 
     # 설정에서 데이터 폴더를 바꿨으면 그 폴더를 쓴다 (동기화 폴더 등).
     settings = QSettings("CalendarMemo", "CalendarMemo")
+    # 통째로 백업 설치가 남긴 설정이 있으면 먼저 적용한다.
+    apply_pending_settings(
+        settings,
+        [default_data_dir(),
+         settings.value("data_dir", "", type=str).strip() or None])
     data_dir = settings.value("data_dir", "", type=str).strip()
     store = Store(Path(data_dir) if data_dir else None)
     window = MainWindow(store)

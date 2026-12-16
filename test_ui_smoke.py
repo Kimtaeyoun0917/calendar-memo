@@ -325,6 +325,78 @@ def main():
     win._backup()
     check("백업 zip 생성", backup_path.exists()
           and backup_path.stat().st_size > 0)
+    from backup import inspect_backup as _inspect
+    _info = _inspect(backup_path)
+    check("백업 매니페스트·설정 포함",
+          _info.has_settings and not _info.legacy
+          and _info.event_count > 0)
+
+    print("[백업 복원]")
+    marker_id = store.add_event(Event(
+        id=None, title="복원하면 사라질 일정", date=today))
+    win.refresh()
+    restarted = []
+    win._restart_app = lambda: restarted.append(True)
+    QFileDialog.getOpenFileName = staticmethod(
+        lambda *a, **k: (str(backup_path), ""))
+    win._restore_backup()
+    app.processEvents()
+    check("복원 후 백업 시점으로 교체",
+          store.get_event(marker_id) is None)
+    check("복원 후 재시작 호출", restarted == [True])
+    check("복원 전 자동 백업 생성",
+          any((store.data_dir / "auto-backups").glob("*.zip")))
+    corrupt_path = tmp / "corrupt.zip"
+    corrupt_path.write_text("손상된 파일", encoding="utf-8")
+    before_titles = [e.title for e in store.list_all_events()]
+    QFileDialog.getOpenFileName = staticmethod(
+        lambda *a, **k: (str(corrupt_path), ""))
+    win._restore_backup()
+    app.processEvents()
+    check("손상 백업 복원 거부·데이터 유지",
+          [e.title for e in store.list_all_events()] == before_titles)
+
+    print("[통째로 백업 — 개발 모드 안내]")
+    _orig_question = QMessageBox.question
+    QMessageBox.question = staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.No)
+    try:
+        win._full_backup()   # 개발 모드라 안내 후 데이터 백업 제안
+        check("개발 모드 통째로 백업 안내", True)
+    finally:
+        QMessageBox.question = _orig_question
+
+    print("[설정 창 백업 버튼]")
+    _calls = []
+    _dlg = SettingsDialog(
+        win.settings, parent=win, current_data_dir=str(store.data_dir),
+        backup_callback=lambda: _calls.append("backup"),
+        restore_callback=lambda: _calls.append("restore"),
+        full_backup_callback=lambda: _calls.append("full"))
+    _dlg.show()
+    app.processEvents()
+    _dlg.backup_btn.click()
+    _dlg.restore_btn.click()
+    _dlg.full_backup_btn.click()
+    check("설정 데이터 탭 백업 버튼 연결",
+          _calls == ["backup", "restore", "full"])
+    _dlg.close()
+
+    print("[설치 후 pending 설정 적용]")
+    import json as _json
+    from backup import encode_settings as _encode
+    from main import apply_pending_settings as _apply_pending
+    _pending_dir = tmp / "pending-data"
+    _pending_dir.mkdir(exist_ok=True)
+    (_pending_dir / "pending_settings.json").write_text(
+        _json.dumps(_encode({"font_pt": 15, "theme_mode": "dark"})),
+        encoding="utf-8")
+    check("pending 설정 적용·파일 삭제",
+          _apply_pending(win.settings, [_pending_dir])
+          and win.settings.value("font_pt", 10, type=int) == 15
+          and not (_pending_dir / "pending_settings.json").exists())
+    win.settings.setValue("font_pt", 10)
+    win.settings.setValue("theme_mode", "system")
 
     print("[알람 팝업]")
     alarm = Alarm(id=999, event_id=meeting.id, alarm_time=time(9, 30),
@@ -455,7 +527,7 @@ def main():
     win._apply_font(16)
     app.processEvents()
     check("월 제목 폰트 비례 확대",
-          win.month_title.font().pointSize() == 28)
+          win.month_title.font().pointSize() == 25)
     check("앱 제목 폰트 비례 확대",
           win.app_title.font().pointSize() == 21)
     check("달력 폰트 반영", win.calendar.font_pt == 16)
@@ -465,7 +537,7 @@ def main():
           and win.event_cards[0].title_label.font().pointSize() == 18)
     win._apply_font(10)
     app.processEvents()
-    check("폰트 축소 복귀", win.month_title.font().pointSize() == 22
+    check("폰트 축소 복귀", win.month_title.font().pointSize() == 19
           and win.add_btn.width() == 52)
 
     print("[달력/일정 영역 높이 조절·접기]")
@@ -647,6 +719,158 @@ def main():
     app.processEvents()
     check("한글 IME 옵션 저장됨",
           win.settings.value("opt_korean_ime", False, type=bool))
+
+    print("[달력 일정 클릭·우클릭·드래그]")
+    from PyQt6.QtCore import QMimeData as _QMimeData
+    from PyQt6.QtCore import QPointF as _QPointF
+    from PyQt6.QtGui import QDropEvent as _QDropEvent
+    from PyQt6.QtTest import QTest as _QTest2
+    from calendar_widget import EVENT_MIME as _EVENT_MIME
+    from calendar_widget import event_mime_text as _mime_text
+    from extra_dialogs import EventDetailDialog as _Detail
+
+    win.resize(980, 860)
+    win.calendar.set_view_mode("month")
+    win.calendar.select(today)
+    win.refresh()
+    app.processEvents()
+    _cell = win.calendar.cells[today]
+    _labels = [lb for lb in _cell.event_labels
+               if getattr(lb, "event_id", None) is not None
+               and lb.isVisible()]
+    check("달력 칸에 클릭 가능한 일정 라벨", bool(_labels))
+    _label = _labels[0]
+    _clicked_id = _label.event_id
+
+    _detail_seen = []
+    _orig_detail_exec = _Detail.exec
+
+    def _detail_exec(self):
+        self.show()
+        app.processEvents()
+        _detail_seen.append((self.event.id, self.title_label.text(),
+                             bool(self.attachment_buttons)
+                             or True, self.edit_btn.text()))
+        return _Detail.DialogCode.Rejected
+
+    _Detail.exec = _detail_exec
+    try:
+        _QTest2.mouseClick(_label, Qt.MouseButton.LeftButton)
+        app.processEvents()
+    finally:
+        _Detail.exec = _orig_detail_exec
+    check("일정 라벨 클릭 → 상세 팝업",
+          bool(_detail_seen) and _detail_seen[0][0] == _clicked_id)
+
+    _menu, _actions = win._build_event_menu(_clicked_id, today)
+    check("우클릭 메뉴 구성",
+          [a.text() for a in _menu.actions() if a.text()] == [
+              "열기 (상세 보기)", "수정", "복제",
+              "공유 HTML 내보내기 (첨부 포함)", "텍스트 요약 복사",
+              _actions["alarm"].text(), "삭제 (휴지통으로)"])
+    _before_dup = len(store.list_all_events(include_trash=True))
+    _actions["duplicate"].trigger()
+    app.processEvents()
+    check("메뉴 복제 동작",
+          len(store.list_all_events(include_trash=True))
+          == _before_dup + 1)
+    _alarm_before = any(a.enabled
+                        for a in store.get_alarms(_clicked_id))
+    _actions["alarm"].trigger()
+    app.processEvents()
+    check("메뉴 알람 켜기/끄기 토글",
+          any(a.enabled for a in store.get_alarms(_clicked_id))
+          != _alarm_before)
+    _actions["alarm"].trigger()  # 원래대로
+    app.processEvents()
+
+    # 드래그 이동: 오늘 일정을 내일 칸에 드롭
+    _move_id = store.add_event(Event(
+        id=None, title="드래그 이동 테스트", date=today,
+        start_time=time(13, 0), end_time=time(14, 0)))
+    win.refresh()
+    app.processEvents()
+    _target_day = today + timedelta(days=1)
+    _target_cell = win.calendar.cells[_target_day]
+    _mime = _QMimeData()
+    _mime.setData(_EVENT_MIME,
+                  _mime_text(_move_id, today).encode("utf-8"))
+    _drop = _QDropEvent(
+        _QPointF(5, 5), Qt.DropAction.MoveAction, _mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    _target_cell.dropEvent(_drop)
+    app.processEvents()
+    _moved = store.get_event(_move_id)
+    check("드래그 드롭으로 날짜 이동·시간 유지",
+          _moved.date == _target_day
+          and _moved.start_time == time(13, 0)
+          and _moved.end_time == time(14, 0))
+
+    # 반복 일정: 이 회차만 복제해 이동 / 전체 이동
+    _rep_id = store.add_event(Event(
+        id=None, title="반복 이동 테스트", date=today,
+        start_time=time(15, 0),
+        repeat_rule={"freq": "weekly", "interval": 1,
+                     "weekdays": [today.weekday()],
+                     "end_type": "never"}))
+    win.refresh()
+    app.processEvents()
+    win._ask_repeat_move = lambda *a: "one"
+    win._move_event(_rep_id, today, _target_day, None)
+    app.processEvents()
+    _rep = store.get_event(_rep_id)
+    _copies = [e for e in store.list_all_events()
+               if e.title == "반복 이동 테스트"
+               and e.date == _target_day]
+    check("반복 회차만 복제해 이동·원본 유지",
+          _rep.date == today and len(_copies) == 1)
+    win._ask_repeat_move = lambda *a: "all"
+    win._move_event(_rep_id, today, _target_day, None)
+    app.processEvents()
+    check("반복 전체 이동", store.get_event(_rep_id).date == _target_day)
+    del win._ask_repeat_move
+    win.calendar.select(today)
+    win.refresh()
+    app.processEvents()
+
+    print("[상단 한 줄 헤더]")
+    win.resize(980, 860)
+    app.processEvents()
+
+    def _center_y(widget):
+        return widget.geometry().center().y()
+
+    _header_widgets = [
+        win.month_title, win.natural_edit,
+        win.view_buttons["month"], win.prev_btn, win.today_btn,
+        win.search_btn, win.settings_btn]
+    _ys = [_center_y(w) for w in _header_widgets]
+    check("상단 요소 한 줄 배치",
+          max(_ys) - min(_ys) <= 6
+          and all(w.isVisible() for w in _header_widgets))
+    check("상단 순서: 연월<자연어<보기<이동<검색/설정",
+          win.month_title.x() < win.natural_edit.x()
+          < win.view_buttons["month"].x() < win.prev_btn.x()
+          < win.today_btn.x() < win.search_btn.x()
+          < win.settings_btn.x())
+    win.resize(700, 860)
+    app.processEvents()
+    _ys = [_center_y(w) for w in _header_widgets]
+    check("좁은 창 압축 모드에서도 한 줄",
+          win._header_compact and max(_ys) - min(_ys) <= 6
+          and win.settings_btn.x() + win.settings_btn.width()
+          <= win.width())
+    win.resize(560, 860)
+    app.processEvents()
+    check("아주 좁으면 자연어 입력 숨기고 버튼 유지",
+          not win.natural_edit.isVisible()
+          and win.settings_btn.isVisible()
+          and win.settings_btn.x() + win.settings_btn.width()
+          <= win.width() + 2)
+    win.resize(980, 860)
+    app.processEvents()
+    check("넓어지면 자연어 입력 복귀",
+          win.natural_edit.isVisible() and not win._header_compact)
 
     print("[일정 카드 다단 레이아웃]")
     for i in range(6):

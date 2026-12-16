@@ -397,7 +397,20 @@ class Store:
                 "ALTER TABLE alarms ADD COLUMN offset_minutes INTEGER")
 
     def close(self) -> None:
-        self.conn.close()
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    def reopen(self) -> None:
+        """DB 파일을 교체한 뒤(백업 복원) 다시 연결한다."""
+        self.close()
+        self.attachments_dir.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
 
     # -- 일정 ---------------------------------------------------------------
 
