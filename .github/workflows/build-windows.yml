@@ -1,0 +1,51 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyQt6 pyinstaller
+
+      - name: Build EXE with PyInstaller
+        run: pyinstaller --noconfirm --windowed --onefile --name CalendarMemo main.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CalendarMemo
+          path: dist/CalendarMemo.exe
+
+      - name: Publish to Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: CalendarMemo 최신 빌드
+          body: |
+            윈도우용 달력+메모 프로그램 최신 빌드입니다.
+
+            ## 실행 방법
+            1. 아래 `CalendarMemo.exe`를 다운로드합니다.
+            2. 더블클릭하면 바로 실행됩니다. (설치 불필요)
+            3. 서명이 없는 파일이라 윈도우 SmartScreen 경고가 뜰 수 있습니다.
+               "추가 정보" → "실행"을 누르면 됩니다.
+            4. 일정 데이터는 `%APPDATA%\CalendarMemo` 폴더에 저장됩니다.
+          files: dist/CalendarMemo.exe
