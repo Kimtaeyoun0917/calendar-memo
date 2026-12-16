@@ -184,6 +184,7 @@ pyinstaller --noconfirm --windowed --onefile --name CalendarMemo main.py
 | `test_db.py` | 데이터 계층·알람·반복·공휴일 테스트 |
 | `test_smart.py` | 자연어·분류·충돌 테스트 |
 | `test_share_weather.py` | 공유·ICS·날씨 테스트 |
+| `test_ui_smoke.py` | 실제 PyQt6 UI 실행 스모크 테스트 (헤드리스) |
 
 ## 테스트
 
@@ -191,6 +192,7 @@ pyinstaller --noconfirm --windowed --onefile --name CalendarMemo main.py
 python test_db.py
 python test_smart.py
 python test_share_weather.py
+python test_ui_smoke.py
 ```
 
 일정 CRUD, 복잡한 반복 판정(매일/평일/요일 복수/격주/몇째 주 요일/
@@ -198,3 +200,7 @@ python test_share_weather.py
 자연어 일정 파싱, 제목 시간 인식, 자동 분류, 충돌 감지,
 공유 HTML 생성(첨부 임베드·이스케이프·용량 경고), ICS 왕복 변환,
 날씨 파싱·캐시를 검증합니다. PyQt6 없이도 실행됩니다.
+`test_ui_smoke.py`는 진짜 PyQt6 위젯을 헤드리스(offscreen)로 띄워
+메인 창·설정·일정 추가/수정/삭제/복원·검색·휴지통·미니 달력·
+보기 전환·자연어 등록·공유/ICS/백업·알람 팝업·시간 피커까지
+실제로 실행해 검증합니다(PyQt6 필요, 실제 데이터는 건드리지 않음).

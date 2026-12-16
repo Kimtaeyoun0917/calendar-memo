@@ -1,0 +1,464 @@
+"""UI 스모크 테스트: 진짜 PyQt6 위젯을 헤드리스로 실행해 검증한다.
+
+실행: python test_ui_smoke.py
+- 화면이 없는 환경에서는 QT_QPA_PLATFORM=offscreen 을 자동으로 쓴다.
+- PyQt6가 없으면 건너뛴다(실패 아님).
+- 실제 사용자 데이터/설정을 건드리지 않는다(임시 폴더 + 임시 QSettings 경로).
+- 모달 대화상자(QMessageBox/QFileDialog)와 다이얼로그 exec()는
+  자동 응답으로 바꿔 실제 생성·저장 경로를 그대로 실행한다.
+"""
+
+import os
+import sys
+import tempfile
+from datetime import date, time, timedelta
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+try:
+    from PyQt6.QtCore import QMimeData, QSettings, Qt, QUrl
+    from PyQt6.QtGui import QDropEvent
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QFileDialog,
+        QMessageBox,
+        QPushButton,
+        QTabWidget,
+    )
+except ImportError:
+    print("PyQt6가 없어 UI 스모크 테스트를 건너뜁니다.")
+    raise SystemExit(0)
+
+PASS = 0
+
+
+def check(name, condition):
+    global PASS
+    assert condition, f"실패: {name}"
+    PASS += 1
+    print(f"  ok - {name}")
+
+
+def find_button(root, text):
+    for btn in root.findChildren(QPushButton):
+        if btn.text() == text:
+            return btn
+    raise AssertionError(f"버튼을 찾지 못함: {text!r}")
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="calendar-memo-smoke-"))
+    # QSettings를 임시 폴더로 격리 (실제 설정 오염 방지)
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(QSettings.Format.IniFormat,
+                      QSettings.Scope.UserScope, str(tmp / "config"))
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("CalendarMemoSmoke")
+    app.setOrganizationName("CalendarMemoSmoke")
+    app.setQuitOnLastWindowClosed(False)
+
+    from alarm import AlarmPopup
+    from db import Alarm, Event, Store
+    from event_dialog import EventDialog
+    from extra_dialogs import SearchDialog, SettingsDialog, TrashDialog
+    from main import MainWindow
+    from time_picker import TimePicker
+
+    # 모달 박스는 자동 응답 (질문=예, 안내/경고=확인)
+    QMessageBox.question = staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.Yes)
+    QMessageBox.information = staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.Ok)
+    QMessageBox.warning = staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.Ok)
+
+    store = Store(tmp / "data")
+    today = date.today()
+
+    print("[메인 창 생성]")
+    win = MainWindow(store)
+    # 네트워크 타이머(날씨/공휴일/알람 검사)는 테스트에서 끈다
+    win.weather_timer.stop()
+    win.holiday_timer.stop()
+    win.scheduler.timer.stop()
+    win.show()
+    app.processEvents()
+    check("MainWindow 생성·표시", win.isVisible())
+    check("트레이 메뉴/메뉴바 구성", win.menuBar() is not None
+          and len(win.menuBar().actions()) >= 1)
+
+    print("[설정 창 — 크래시 재현 지점]")
+    # 다이얼로그 exec를 '저장 누름'으로 바꿔 전체 경로 실행
+    orig_settings_exec = SettingsDialog.exec
+
+    def settings_exec_save(self):
+        self.show()
+        app.processEvents()
+        tabs = self.findChild(QTabWidget)
+        for i in range(tabs.count()):
+            tabs.setCurrentIndex(i)
+            app.processEvents()
+        self.font_spin.setValue(12)
+        self._on_save()
+        return SettingsDialog.DialogCode.Accepted
+
+    SettingsDialog.exec = settings_exec_save
+    try:
+        find_button(win, "⚙").click()          # 상단 설정 버튼
+        app.processEvents()
+        check("설정 버튼 클릭 → 저장까지 완료",
+              win.settings.value("font_pt", 10, type=int) == 12)
+        find_button(win, "설정").click()        # 하단 설정 버튼
+        app.processEvents()
+        check("하단 설정 버튼도 정상", True)
+    finally:
+        SettingsDialog.exec = orig_settings_exec
+
+    # 설정 취소 경로
+    SettingsDialog.exec = lambda self: SettingsDialog.DialogCode.Rejected
+    try:
+        win._open_settings()
+        check("설정 취소 경로", True)
+    finally:
+        SettingsDialog.exec = orig_settings_exec
+
+    print("[일정 추가 창]")
+    orig_event_exec = EventDialog.exec
+    captured = {}
+
+    def event_exec_fill(title, memo=""):
+        def _exec(self):
+            self.show()
+            app.processEvents()
+            if title:
+                self.title_edit.setText(title)
+            if memo:
+                self.memo_edit.setPlainText(memo)
+            captured["dialog"] = self
+            self._on_save()
+            return (EventDialog.DialogCode.Accepted
+                    if self.result_event is not None
+                    else EventDialog.DialogCode.Rejected)
+        return _exec
+
+    EventDialog.exec = event_exec_fill(
+        "09시 30분 회의", "자료 https://example.com 준비")
+    try:
+        win.calendar.select(today)
+        find_button(win, "＋").click()
+        app.processEvents()
+    finally:
+        EventDialog.exec = orig_event_exec
+    events = store.events_on(today)
+    check("＋ 버튼으로 일정 추가됨",
+          any(ev.title == "09시 30분 회의" for ev in events))
+    meeting = next(ev for ev in events if ev.title == "09시 30분 회의")
+    check("제목 시간 자동 인식 (09:30)",
+          meeting.start_time == time(9, 30))
+    alarms = store.get_alarms(meeting.id)
+    check("회의 키워드 알람 자동 추가", len(alarms) >= 1)
+
+    print("[일정 수정]")
+    EventDialog.exec = event_exec_fill("09시 30분 회의 (수정됨)")
+    try:
+        win._edit_event_by_id(meeting.id)
+        app.processEvents()
+    finally:
+        EventDialog.exec = orig_event_exec
+    check("일정 제목 수정 반영",
+          store.get_event(meeting.id).title == "09시 30분 회의 (수정됨)")
+
+    print("[첨부 드래그&드롭]")
+    attach_src = tmp / "메모.txt"
+    attach_src.write_text("첨부 내용", encoding="utf-8")
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(attach_src))])
+    drop = QDropEvent(
+        dlg.rect().center().toPointF(),
+        Qt.DropAction.CopyAction, mime,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    check("드롭 처리 성공", dlg._handle_drop(drop) is True)
+    check("대기 첨부 등록", len(dlg.pending_attachments) == 1)
+    dlg.title_edit.setText("첨부 있는 일정")
+    dlg._on_save()
+    check("첨부 일정 저장 결과", dlg.result_event is not None)
+    win._apply_dialog(dlg)
+    attached_id = dlg.result_event.id
+    check("첨부파일 DB 반영",
+          len(store.list_attachments(attached_id)) == 1)
+
+    print("[시간 피커]")
+    picker = TimePicker(time(9, 0))
+    picker.show()
+    picker.pick_button.click()
+    app.processEvents()
+    popup = picker._popup
+    check("시간 피커 팝업 열림", popup is not None and popup.isVisible())
+    popup._hour_buttons[14].click()
+    popup._minute_buttons[6].click()   # 30분
+    find_button(popup, "확인").click()
+    app.processEvents()
+    check("시·분 버튼 선택 적용", picker.time_value() == time(14, 30))
+
+    print("[보기 전환·이동]")
+    for mode in ("week", "day", "month"):
+        find_button(win, {"month": "월간", "week": "주간",
+                          "day": "일간"}[mode]).click()
+        app.processEvents()
+        check(f"{mode} 보기 전환", win.calendar.view_mode == mode)
+    find_button(win, "›").click()
+    app.processEvents()
+    check("다음 이동", win.calendar.current.month
+          == (today.month % 12) + 1 or today.day > 28)
+    find_button(win, "‹").click()
+    find_button(win, "오늘").click()
+    app.processEvents()
+    check("오늘로 복귀", win.calendar.selected == today)
+
+    print("[자연어 등록]")
+    EventDialog.exec = event_exec_fill("")  # prefill 제목 유지
+    try:
+        win.natural_edit.setText("내일 오후 3시 병원")
+        win._natural_add()
+        app.processEvents()
+    finally:
+        EventDialog.exec = orig_event_exec
+    tomorrow_events = store.events_on(today + timedelta(days=1))
+    check("자연어 일정 등록됨",
+          any("병원" in ev.title for ev in tomorrow_events))
+
+    print("[검색 창]")
+    orig_search_exec = SearchDialog.exec
+
+    def search_exec(self):
+        self.show()
+        self.query_edit.setText("회의")
+        self._search()
+        app.processEvents()
+        assert self.results.count() >= 1
+        self._choose(self.results.item(0))
+        return SearchDialog.DialogCode.Accepted
+
+    SearchDialog.exec = search_exec
+    try:
+        win._open_search()
+        app.processEvents()
+        check("검색 후 날짜 이동", True)
+    finally:
+        SearchDialog.exec = orig_search_exec
+
+    print("[삭제 → 휴지통 → 복원]")
+    win.calendar.select(today)
+    win.refresh()
+    # 목록에서 회의 일정 선택 후 삭제 (질문 박스는 자동 '예')
+    target_item = None
+    for i in range(win.event_list.count()):
+        item = win.event_list.item(i)
+        if item.data(Qt.ItemDataRole.UserRole) == meeting.id:
+            target_item = item
+    check("일정 목록에 회의 표시", target_item is not None)
+    win.event_list.setCurrentItem(target_item)
+    win._delete_selected()
+    app.processEvents()
+    check("삭제하면 휴지통으로",
+          store.get_event(meeting.id).deleted_at is not None)
+
+    orig_trash_exec = TrashDialog.exec
+
+    def trash_exec(self):
+        self.show()
+        app.processEvents()
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == meeting.id:
+                self.list_widget.setCurrentItem(item)
+        self._restore()
+        return TrashDialog.DialogCode.Accepted
+
+    TrashDialog.exec = trash_exec
+    try:
+        win._open_trash()
+        app.processEvents()
+    finally:
+        TrashDialog.exec = orig_trash_exec
+    check("휴지통에서 복원됨",
+          store.get_event(meeting.id).deleted_at is None)
+
+    print("[미니 달력]")
+    win._toggle_mini()
+    app.processEvents()
+    check("미니 달력 열림", win.mini.isVisible())
+    win.mini.refresh()
+    win.mini._show_day(today)
+    app.processEvents()
+    win._toggle_mini()
+    app.processEvents()
+    check("미니 달력 닫힘", not win.mini.isVisible())
+
+    print("[공유 HTML / ICS / 백업]")
+    share_path = tmp / "공유.html"
+    QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (str(share_path), ""))
+    win._share_event_html(attached_id)
+    check("공유 HTML 생성", share_path.exists()
+          and "첨부 있는 일정" in share_path.read_text(encoding="utf-8"))
+
+    ics_path = tmp / "export.ics"
+    QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (str(ics_path), ""))
+    win._export_ics()
+    check("ICS 내보내기", ics_path.exists()
+          and "BEGIN:VCALENDAR" in ics_path.read_text(encoding="utf-8"))
+
+    before = len(store.list_all_events())
+    QFileDialog.getOpenFileName = staticmethod(
+        lambda *a, **k: (str(ics_path), ""))
+    win._import_ics()
+    app.processEvents()
+    check("ICS 가져오기", len(store.list_all_events()) > before)
+
+    backup_path = tmp / "backup.zip"
+    QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (str(backup_path), ""))
+    win._backup()
+    check("백업 zip 생성", backup_path.exists()
+          and backup_path.stat().st_size > 0)
+
+    print("[알람 팝업]")
+    alarm = Alarm(id=999, event_id=meeting.id, alarm_time=time(9, 30),
+                  repeat_type="once", start_date=today,
+                  offset_minutes=10)
+    event = store.get_event(meeting.id)
+    popup = AlarmPopup(alarm, today, event)
+    got = []
+    popup.confirmed.connect(lambda aid, occ: got.append(("확인", aid)))
+    popup.snoozed.connect(lambda aid, occ: got.append(("스누즈", aid)))
+    popup.show()
+    app.processEvents()
+    check("알람 팝업 표시", popup.isVisible())
+    find_button(popup, "10분 뒤 다시 알림").click()
+    app.processEvents()
+    check("스누즈 신호", got == [("스누즈", 999)])
+
+    popup2 = AlarmPopup(alarm, today, event)
+    popup2.confirmed.connect(lambda aid, occ: got.append(("확인", aid)))
+    popup2.show()
+    app.processEvents()
+    find_button(popup2, "확인").click()
+    app.processEvents()
+    check("확인 신호", got[-1] == ("확인", 999))
+
+    print("[옵션 메뉴 액션]")
+    menu = win.menuBar().actions()[0].menu()
+    actions = {a.text(): a for a in menu.actions() if a.text()}
+    SettingsDialog.exec = lambda self: SettingsDialog.DialogCode.Rejected
+    SearchDialog.exec = lambda self: SearchDialog.DialogCode.Rejected
+    TrashDialog.exec = lambda self: TrashDialog.DialogCode.Accepted
+    try:
+        actions["설정 (폰트·단축키·스마트 기능)"].trigger()
+        actions["일정 검색"].trigger()
+        actions["휴지통"].trigger()
+        app.processEvents()
+        check("메뉴에서 설정/검색/휴지통 열기", True)
+    finally:
+        SettingsDialog.exec = orig_settings_exec
+        SearchDialog.exec = orig_search_exec
+        TrashDialog.exec = orig_trash_exec
+    actions["미니 달력 켜기/끄기"].trigger()
+    app.processEvents()
+    check("메뉴에서 미니 달력 켜기", win.mini.isVisible())
+    actions["미니 달력 켜기/끄기"].trigger()
+    app.processEvents()
+    check("메뉴에서 미니 달력 끄기", not win.mini.isVisible())
+
+    print("[반복·알람 UI 전수]")
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    for i in range(dlg.repeat_preset.count()):
+        dlg.repeat_preset.setCurrentIndex(i)
+        app.processEvents()
+        rule = dlg._build_rule()
+        assert rule is None or isinstance(rule, dict), dlg._preset_key()
+    check("반복 프리셋 전부 순회·규칙 생성", True)
+    for i in range(dlg.freq_combo.count()):
+        dlg._set_preset("custom")
+        dlg.freq_combo.setCurrentIndex(i)
+        dlg.monthly_mode.setCurrentIndex(1)
+        dlg.end_type.setCurrentIndex(2)
+        app.processEvents()
+        assert isinstance(dlg._build_rule(), dict)
+    check("사용자 지정 반복(주기·몇째주·횟수) 규칙 생성", True)
+    dlg.alarm_check.setChecked(True)
+    for i in range(dlg.alarm_repeat_combo.count()):
+        dlg.alarm_mode_absolute.setChecked(True)
+        dlg.alarm_repeat_combo.setCurrentIndex(i)
+        app.processEvents()
+        assert dlg._build_alarms(today)
+    dlg.alarm_mode_offset.setChecked(True)
+    for check_box in dlg.offset_checks.values():
+        check_box.setChecked(True)
+    app.processEvents()
+    check("알람 모드·반복 전부 순회",
+          len(dlg._build_alarms(today)) == len(dlg.offset_checks))
+    dlg.close()
+
+    print("[캡처 붙여넣기]")
+    from PyQt6.QtGui import QImage
+    image = QImage(8, 8, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.red)
+    QApplication.clipboard().setImage(image)
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    check("클립보드 이미지 붙여넣기", dlg._try_paste_image() is True
+          and len(dlg.pending_attachments) == 1)
+    dlg.close()
+
+    print("[설정 공휴일 업데이트 버튼]")
+    called = []
+    dlg = SettingsDialog(
+        win.settings, parent=win,
+        holiday_update_callback=lambda done: (
+            called.append(True), done(True, "", None)))
+    dlg.show()
+    dlg.holiday_update_btn.click()
+    app.processEvents()
+    check("공휴일 업데이트 콜백 호출", called == [True])
+    dlg.close()
+
+    print("[알람 스케줄러 실제 발화]")
+    from datetime import datetime
+    ev_id = store.add_event(Event(
+        id=None, title="스케줄러 테스트", date=today,
+        start_time=time(9, 0), end_time=time(10, 0)))
+    store.set_alarms(ev_id, [Alarm(
+        id=None, event_id=ev_id, alarm_time=time(0, 1),
+        repeat_type="once", start_date=today, end_date=today)])
+    yesterday = (datetime.now() - timedelta(days=1)).isoformat(
+        timespec="seconds")
+    store.conn.execute(
+        "UPDATE alarms SET created_at=? WHERE event_id=?",
+        (yesterday, ev_id))
+    store.conn.commit()
+    win.scheduler.check()
+    app.processEvents()
+    check("기한 지난 알람 팝업 발화", len(win.scheduler.open_popups) >= 1)
+    for popup in list(win.scheduler.open_popups.values()):
+        popup._on_confirm()
+    app.processEvents()
+    check("팝업 확인 후 정리", len(win.scheduler.open_popups) == 0)
+
+    print("[종료 경로]")
+    win.mini.allow_close = True
+    win._force_quit = True
+    win.close()
+    app.processEvents()
+    check("창 닫기 정상", True)
+
+    store.close()
+    print(f"\n전부 통과 ({PASS}개 검사)")
+
+
+if __name__ == "__main__":
+    main()
