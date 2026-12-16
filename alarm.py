@@ -42,8 +42,21 @@ class AlarmPopup(QDialog):
 
         layout = QVBoxLayout(self)
 
-        time_label = QLabel(
-            f"⏰ {alarm.alarm_time.strftime('%H:%M')} 알람")
+        if alarm.offset_minutes is not None:
+            if alarm.offset_minutes == 0:
+                label_text = "⏰ 일정 시작 시간입니다"
+            elif alarm.offset_minutes >= 1440:
+                label_text = "⏰ 일정 하루 전 알람"
+            elif alarm.offset_minutes >= 60:
+                label_text = (f"⏰ 일정 {alarm.offset_minutes // 60}시간 "
+                              "전 알람")
+            else:
+                label_text = f"⏰ 일정 {alarm.offset_minutes}분 전 알람"
+            if event.start_time:
+                label_text += f" (시작 {event.start_time.strftime('%H:%M')})"
+        else:
+            label_text = f"⏰ {alarm.alarm_time.strftime('%H:%M')} 알람"
+        time_label = QLabel(label_text)
         time_label.setStyleSheet("color:#5a6577;")
         layout.addWidget(time_label)
 

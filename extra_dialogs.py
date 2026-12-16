@@ -6,8 +6,10 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -15,10 +17,14 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 try:
@@ -26,32 +32,77 @@ try:
 except ImportError:  # pragma: no cover
     QKeySequenceEdit = None
 
+from autostart import is_autostart_enabled
 from db import Store
 
 
+def _hint(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setStyleSheet("color:#8a94a6; font-size:11px;")
+    label.setWordWrap(True)
+    return label
+
+
 class SettingsDialog(QDialog):
-    """폰트 크기, 전역 단축키, 트레이/미니 달력 옵션."""
+    """폰트·단축키·표시·스마트 기능·데이터 옵션."""
 
     def __init__(self, settings, parent=None,
                  holiday_last_updated=None,
-                 holiday_update_callback=None):
+                 holiday_update_callback=None,
+                 current_data_dir=""):
         super().__init__(parent)
         self.settings = settings
         self.holiday_update_callback = holiday_update_callback
         self.setWindowTitle("설정")
-        self.setMinimumWidth(420)
+        self.setMinimumSize(520, 560)
 
         layout = QVBoxLayout(self)
-        form = QFormLayout()
+        tabs = QTabWidget()
+        tabs.addTab(self._scroll(self._general_tab(holiday_last_updated)),
+                    "일반")
+        tabs.addTab(self._scroll(self._smart_tab()), "스마트 기능")
+        tabs.addTab(self._scroll(self._data_tab(current_data_dir)),
+                    "데이터·연동")
+        layout.addWidget(tabs, stretch=1)
 
-        # 폰트 크기 (슬라이더 + 숫자)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(
+            QDialogButtonBox.StandardButton.Save).setText("저장")
+        buttons.button(
+            QDialogButtonBox.StandardButton.Cancel).setText("취소")
+        buttons.accepted.connect(self._on_save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _scroll(widget: QWidget) -> QScrollArea:
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QScrollArea.Shape.NoFrame)
+        area.setWidget(widget)
+        return area
+
+    def _check(self, label: str, key: str, default: bool) -> QCheckBox:
+        check = QCheckBox(label)
+        check.setChecked(self.settings.value(key, default, type=bool))
+        check.setProperty("settings_key", key)
+        return check
+
+    # -- 일반 탭 -------------------------------------------------------------
+
+    def _general_tab(self, holiday_last_updated) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+
         font_row = QHBoxLayout()
         self.font_slider = QSlider(Qt.Orientation.Horizontal)
         self.font_slider.setRange(8, 20)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(8, 20)
         self.font_spin.setSuffix(" pt")
-        current_pt = settings.value("font_pt", 10, type=int)
+        current_pt = self.settings.value("font_pt", 10, type=int)
         self.font_slider.setValue(current_pt)
         self.font_spin.setValue(current_pt)
         self.font_slider.valueChanged.connect(self.font_spin.setValue)
@@ -65,30 +116,69 @@ class SettingsDialog(QDialog):
         form.addRow("", self.preview)
         self._update_preview(current_pt)
 
-        # 전역 단축키
         self.hotkey_main_edit = self._make_hotkey_edit(
-            settings.value("hotkey_main", "Ctrl+Alt+C", type=str))
+            self.settings.value("hotkey_main", "Ctrl+Alt+C", type=str))
         form.addRow("달력 열기 단축키", self.hotkey_main_edit)
         self.hotkey_mini_edit = self._make_hotkey_edit(
-            settings.value("hotkey_mini", "Ctrl+Alt+M", type=str))
+            self.settings.value("hotkey_mini", "Ctrl+Alt+M", type=str))
         form.addRow("미니 달력 단축키", self.hotkey_mini_edit)
-        hint = QLabel("단축키 칸을 클릭하고 원하는 키 조합을 누르세요. "
-                      "비우면 단축키를 사용하지 않습니다.")
-        hint.setStyleSheet("color:#8a94a6; font-size:11px;")
-        hint.setWordWrap(True)
-        form.addRow("", hint)
+        form.addRow("", _hint(
+            "단축키 칸을 클릭하고 원하는 키 조합을 누르세요. "
+            "비우면 단축키를 사용하지 않습니다."))
 
-        self.tray_check = QCheckBox("창을 닫으면 트레이로 최소화")
-        self.tray_check.setChecked(
-            settings.value("minimize_to_tray", True, type=bool))
+        self.tray_check = self._check(
+            "창을 닫으면 트레이로 최소화", "minimize_to_tray", True)
         form.addRow("", self.tray_check)
-
-        self.mini_top_check = QCheckBox("미니 달력 항상 위에 표시")
-        self.mini_top_check.setChecked(
-            settings.value("mini_always_top", True, type=bool))
+        self.mini_top_check = self._check(
+            "미니 달력 항상 위에 표시", "mini_always_top", True)
         form.addRow("", self.mini_top_check)
 
-        # 대한민국 공휴일 정기 업데이트
+        self.autostart_check = QCheckBox(
+            "윈도우 시작 시 자동 실행 (트레이로 시작)")
+        self.autostart_check.setChecked(is_autostart_enabled())
+        import sys
+        if sys.platform != "win32":
+            self.autostart_check.setEnabled(False)
+            self.autostart_check.setToolTip(
+                "윈도우에서만 사용할 수 있습니다.")
+        form.addRow("", self.autostart_check)
+
+        # 표시 옵션
+        form.addRow(QLabel("<b>달력 표시</b>"))
+        self.show_count_check = self._check(
+            "날짜별 일정 개수 표시", "opt_show_count", True)
+        form.addRow("", self.show_count_check)
+        self.weather_check = self._check(
+            "날씨 표시 (Open-Meteo)", "opt_weather", True)
+        form.addRow("", self.weather_check)
+        self.weather_city_edit = QLineEdit(
+            self.settings.value("weather_city", "대전", type=str))
+        self.weather_city_edit.setPlaceholderText("도시 이름 (예: 대전, 서울)")
+        form.addRow("날씨 도시", self.weather_city_edit)
+        self.natural_check = self._check(
+            "자연어 일정 입력창 표시", "opt_natural_input", True)
+        form.addRow("", self.natural_check)
+
+        # 새 일정 기본값
+        form.addRow(QLabel("<b>새 일정 기본값</b>"))
+        self.default_repeat_combo = QComboBox()
+        for label, key in [("반복 없음", "none"), ("매일", "daily"),
+                           ("평일만", "weekdays"), ("매주", "weekly"),
+                           ("매월", "monthly"), ("매년", "yearly")]:
+            self.default_repeat_combo.addItem(label, key)
+        current_repeat = self.settings.value(
+            "default_repeat", "daily", type=str)
+        for i in range(self.default_repeat_combo.count()):
+            if self.default_repeat_combo.itemData(i) == current_repeat:
+                self.default_repeat_combo.setCurrentIndex(i)
+        form.addRow("기본 반복", self.default_repeat_combo)
+        self.alarm_default_check = self._check(
+            "알람 기본 켜짐", "alarm_default_on", True)
+        form.addRow("", self.alarm_default_check)
+        form.addRow("", _hint(
+            "새 일정 시간과 알람 시각은 현재 시간 +10분이 기본입니다."))
+
+        # 공휴일
         holiday_row = QHBoxLayout()
         self.holiday_status = QLabel()
         self.holiday_status.setWordWrap(True)
@@ -101,24 +191,95 @@ class SettingsDialog(QDialog):
         holiday_row.addWidget(self.holiday_status, stretch=1)
         holiday_row.addWidget(self.holiday_update_btn)
         form.addRow("공휴일", holiday_row)
-        holiday_hint = QLabel(
+        form.addRow("", _hint(
             "올해·내년 대한민국 공휴일을 30일마다 자동으로 확인합니다. "
-            "네트워크가 안 되면 내장·캐시 데이터를 그대로 씁니다.")
-        holiday_hint.setStyleSheet("color:#8a94a6; font-size:11px;")
-        holiday_hint.setWordWrap(True)
-        form.addRow("", holiday_hint)
-        layout.addLayout(form)
+            "네트워크가 안 되면 내장·캐시 데이터를 그대로 씁니다."))
+        return page
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save
-            | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(
-            QDialogButtonBox.StandardButton.Save).setText("저장")
-        buttons.button(
-            QDialogButtonBox.StandardButton.Cancel).setText("취소")
-        buttons.accepted.connect(self._on_save)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+    # -- 스마트 탭 -------------------------------------------------------------
+
+    def _smart_tab(self) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+
+        self.title_time_check = self._check(
+            "제목 속 시간 자동 인식 (예: 09시 30분 회의)",
+            "opt_title_time", True)
+        form.addRow("", self.title_time_check)
+        form.addRow("", _hint(
+            "제목에 시간이 있으면 일정 시간과 알람 시각을 그 시각으로 "
+            "자동 설정합니다. 직접 바꾼 시간은 덮어쓰지 않습니다."))
+
+        self.meeting_check = self._check(
+            "회의 등 키워드면 시작 전 알람 자동 추가",
+            "opt_meeting_alarm", True)
+        form.addRow("", self.meeting_check)
+        form.addRow("", _hint(
+            "키워드가 있으면 정시·10분 전·30분 전·1시간 전에 알립니다."))
+        self.meeting_keywords_edit = QLineEdit(
+            self.settings.value("meeting_keywords", "", type=str))
+        self.meeting_keywords_edit.setPlaceholderText(
+            "비우면 기본값 (회의, 미팅, 면담, 보고, 발표, 약속, 진료, 예약)")
+        form.addRow("키워드", self.meeting_keywords_edit)
+        form.addRow("", _hint("쉼표로 구분해 입력하세요."))
+
+        self.classify_check = self._check(
+            "제목으로 일정 자동 분류 (업무/가족/개인/운동 등)",
+            "opt_auto_classify", True)
+        form.addRow("", self.classify_check)
+        self.category_rules_edit = QPlainTextEdit(
+            self.settings.value("category_rules", "", type=str))
+        self.category_rules_edit.setPlaceholderText(
+            '비우면 기본 규칙. JSON 형식 예: '
+            '{"업무": ["회의", "보고"], "운동": ["수영"]}')
+        self.category_rules_edit.setMaximumHeight(80)
+        form.addRow("분류 규칙", self.category_rules_edit)
+
+        self.conflict_check = self._check(
+            "같은 시간대 일정이 있으면 저장 시 경고",
+            "opt_conflict_warn", True)
+        form.addRow("", self.conflict_check)
+        return page
+
+    # -- 데이터 탭 -------------------------------------------------------------
+
+    def _data_tab(self, current_data_dir: str) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+        form.addRow(QLabel("<b>데이터 폴더</b>"))
+        form.addRow("", _hint(
+            f"현재 사용 중: {current_data_dir}"))
+        dir_row = QHBoxLayout()
+        self.data_dir_edit = QLineEdit(
+            self.settings.value("data_dir", "", type=str))
+        self.data_dir_edit.setPlaceholderText(
+            "비우면 기본 폴더 (%APPDATA%\\CalendarMemo)")
+        browse_btn = QPushButton("찾아보기")
+        browse_btn.clicked.connect(self._browse_data_dir)
+        dir_row.addWidget(self.data_dir_edit, stretch=1)
+        dir_row.addWidget(browse_btn)
+        form.addRow("폴더", dir_row)
+        form.addRow("", _hint(
+            "OneDrive·Google Drive 동기화 폴더를 지정하면 다른 PC와 "
+            "데이터를 공유할 수 있습니다. 변경은 프로그램 재시작 후 "
+            "적용되며, 기존 데이터는 자동으로 옮겨지지 않으니 "
+            "백업 zip을 풀어 옮기거나 폴더를 직접 복사하세요. "
+            "여러 PC에서 동시에 켜 두면 DB가 깨질 수 있습니다."))
+        form.addRow(QLabel("<b>PC·모바일 연동</b>"))
+        form.addRow("", _hint(
+            "옵션 메뉴에서 ICS 파일 내보내기/가져오기를 할 수 있습니다. "
+            "내보낸 .ics를 휴대폰 캘린더 앱(구글 캘린더 등)에서 열면 "
+            "일정이 들어가고, 반대로 가져올 수도 있습니다. "
+            "서버 실시간 동기화는 지원하지 않습니다. "
+            "일정 공유 버튼으로는 첨부 포함 HTML 파일을 만들 수 있습니다."))
+        return page
+
+    def _browse_data_dir(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "데이터 폴더 선택")
+        if path:
+            self.data_dir_edit.setText(path)
+
+    # -- 공휴일 ----------------------------------------------------------------
 
     def _set_holiday_status(self, last_updated) -> None:
         if last_updated:
@@ -135,7 +296,6 @@ class SettingsDialog(QDialog):
         self.holiday_status.setText("공휴일 데이터를 가져오는 중입니다…")
 
         def done(success, message, last_updated):
-            # 설정 창이 이미 닫혔어도 콜백이 오류를 내지 않게 한다.
             try:
                 self._set_holiday_status(last_updated)
                 if not success:
@@ -169,15 +329,26 @@ class SettingsDialog(QDialog):
         self.preview.setFont(font)
 
     def _on_save(self) -> None:
-        self.settings.setValue("font_pt", self.font_spin.value())
-        self.settings.setValue(
-            "hotkey_main", self._hotkey_text(self.hotkey_main_edit))
-        self.settings.setValue(
-            "hotkey_mini", self._hotkey_text(self.hotkey_mini_edit))
-        self.settings.setValue(
-            "minimize_to_tray", self.tray_check.isChecked())
-        self.settings.setValue(
-            "mini_always_top", self.mini_top_check.isChecked())
+        s = self.settings
+        s.setValue("font_pt", self.font_spin.value())
+        s.setValue("hotkey_main", self._hotkey_text(self.hotkey_main_edit))
+        s.setValue("hotkey_mini", self._hotkey_text(self.hotkey_mini_edit))
+        s.setValue("autostart", self.autostart_check.isChecked())
+        for check in (self.tray_check, self.mini_top_check,
+                      self.show_count_check, self.weather_check,
+                      self.natural_check, self.alarm_default_check,
+                      self.title_time_check, self.meeting_check,
+                      self.classify_check, self.conflict_check):
+            s.setValue(check.property("settings_key"), check.isChecked())
+        s.setValue("weather_city",
+                   self.weather_city_edit.text().strip() or "대전")
+        s.setValue("default_repeat",
+                   self.default_repeat_combo.currentData())
+        s.setValue("meeting_keywords",
+                   self.meeting_keywords_edit.text().strip())
+        s.setValue("category_rules",
+                   self.category_rules_edit.toPlainText().strip())
+        s.setValue("data_dir", self.data_dir_edit.text().strip())
         self.accept()
 
 
