@@ -1,8 +1,10 @@
 """일정 추가/수정 대화상자.
 
-메모, 이미지·파일 첨부(드래그&드롭 포함), 복잡한 반복,
-알람(지정 시각/시작 전 오프셋), 공유(HTML/텍스트),
+메모, 이미지·파일 첨부(드래그&드롭 포함), 반복과 알람을 한 영역에서
+설정하는 통합 섹션(요약 문장 표시), 공유(HTML/텍스트),
 제목 시간 자동 인식·자동 분류·충돌 경고를 지원한다.
+새 일정 알람 기본값은 시작 정시이며, 반복·알람 기본값은
+설정(옵션)에서 바꿀 수 있다.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -60,6 +63,7 @@ from smart import (
     has_keyword,
 )
 from textutil import find_urls
+from theme import current as current_theme
 from time_picker import TimePicker
 
 # 일정 색상 팔레트 (이름, 달력 라벨 배경색)
@@ -162,7 +166,7 @@ class EventDialog(QDialog):
         self._color_touched = False
 
         self.setWindowTitle("일정 수정" if event else "일정 추가")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(660)
         self.setAcceptDrops(True)
 
         chosen = event.date if event else day
@@ -247,7 +251,7 @@ class EventDialog(QDialog):
         form.addRow("색상", self.color_combo)
 
         layout.addLayout(form)
-        layout.addWidget(self._build_repeat_group(chosen))
+        layout.addWidget(self._build_repeat_alarm_group(chosen))
 
         memo_form = QFormLayout()
         self.memo_edit = QTextEdit(event.memo if event else "")
@@ -301,8 +305,6 @@ class EventDialog(QDialog):
             for att in store.list_attachments(event.id):
                 self._append_existing_item(att)
 
-        layout.addWidget(self._build_alarm_group(chosen))
-
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel)
@@ -327,11 +329,143 @@ class EventDialog(QDialog):
             return self.settings.value(key, default, type=bool)
         return self.settings.value(key, default, type=type(default))
 
-    # -- 반복 UI --------------------------------------------------------------
+    # -- 반복·알람 통합 UI ------------------------------------------------------
 
-    def _build_repeat_group(self, chosen: date) -> QWidget:
-        group = QGroupBox("반복")
-        layout = QVBoxLayout(group)
+    def _build_repeat_alarm_group(self, chosen: date) -> QWidget:
+        """반복과 알람을 한 영역에 나란히 놓고 요약을 보여준다."""
+        group = QGroupBox("🔁 반복 · ⏰ 알람")
+        outer = QVBoxLayout(group)
+
+        theme = current_theme()
+        self.repeat_alarm_summary = QLabel("")
+        self.repeat_alarm_summary.setWordWrap(True)
+        self.repeat_alarm_summary.setStyleSheet(
+            f"background:{theme.selected_bg}; color:{theme.text};"
+            f" border:1px solid {theme.border}; border-radius:8px;"
+            " padding:6px 10px; font-weight:bold;")
+        outer.addWidget(self.repeat_alarm_summary)
+
+        columns = QHBoxLayout()
+        columns.setSpacing(14)
+        columns.addWidget(self._build_repeat_section(chosen), stretch=1)
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setStyleSheet(f"color:{theme.border};")
+        columns.addWidget(divider)
+        columns.addWidget(self._build_alarm_section(chosen), stretch=1)
+        outer.addLayout(columns)
+
+        # 무엇이 바뀌든 요약 문장을 바로 갱신한다.
+        update = self._update_repeat_alarm_summary
+        self.repeat_preset.currentIndexChanged.connect(update)
+        self.freq_combo.currentIndexChanged.connect(update)
+        self.interval_spin.valueChanged.connect(update)
+        for check in self.weekday_checks:
+            check.toggled.connect(update)
+        self.monthly_mode.currentIndexChanged.connect(update)
+        self.nth_combo.currentIndexChanged.connect(update)
+        self.monthly_weekday.currentIndexChanged.connect(update)
+        self.end_type.currentIndexChanged.connect(update)
+        self.repeat_until_edit.dateChanged.connect(update)
+        self.repeat_count_spin.valueChanged.connect(update)
+        self.alarm_check.toggled.connect(update)
+        self.alarm_mode_absolute.toggled.connect(update)
+        self.alarm_mode_offset.toggled.connect(update)
+        for check in self.offset_checks.values():
+            check.toggled.connect(update)
+        self.alarm_repeat_combo.currentIndexChanged.connect(update)
+        self.alarm_time_picker.timeChanged.connect(update)
+        self.period_start.dateChanged.connect(update)
+        self.period_end.dateChanged.connect(update)
+        self.date_edit.dateChanged.connect(update)
+        self.start_picker.timeChanged.connect(update)
+        self._update_repeat_alarm_summary()
+        return group
+
+    def _repeat_summary_text(self) -> str:
+        rule = self._build_rule()
+        if rule is None:
+            return "반복 없음"
+        freq = rule["freq"]
+        interval = int(rule.get("interval") or 1)
+        chosen = self._chosen_date()
+        if freq == "daily":
+            text = "매일 반복" if interval == 1 else f"{interval}일마다 반복"
+        elif freq == "weekdays":
+            text = ("평일마다 반복" if interval == 1
+                    else f"{interval}주마다 평일 반복")
+        elif freq == "weekly":
+            days = "·".join(
+                f"{WEEKDAY_LABELS[i]}요일"
+                for i in sorted(rule.get("weekdays") or []))
+            if interval == 1:
+                text = f"매주 {days} 반복"
+            elif interval == 2:
+                text = f"격주 {days} 반복"
+            else:
+                text = f"{interval}주마다 {days} 반복"
+        elif freq == "monthly":
+            prefix = "매월" if interval == 1 else f"{interval}개월마다"
+            if rule.get("monthly_mode") == "nth":
+                nth_label = {1: "첫째", 2: "둘째", 3: "셋째", 4: "넷째",
+                             5: "다섯째", -1: "마지막"}.get(
+                                 int(rule.get("nth", 1)), "첫째")
+                weekday = WEEKDAY_LABELS[int(rule.get("weekday", 0))]
+                text = f"{prefix} {nth_label} {weekday}요일 반복"
+            else:
+                text = f"{prefix} {chosen.day}일 반복"
+        elif freq == "yearly":
+            prefix = "매년" if interval == 1 else f"{interval}년마다"
+            text = f"{prefix} {chosen.month}월 {chosen.day}일 반복"
+        else:
+            text = "반복"
+        if rule.get("end_type") == "until" and rule.get("until"):
+            until = date.fromisoformat(rule["until"])
+            text += f" ({until.year}년 {until.month}월 {until.day}일까지)"
+        elif rule.get("end_type") == "count" and rule.get("count"):
+            text += f" ({rule['count']}회)"
+        return text
+
+    def _alarm_summary_text(self) -> str:
+        if not self.alarm_check.isChecked():
+            return "알람 없음"
+        if self.alarm_mode_offset.isChecked():
+            labels = [label for label, minutes in OFFSET_CHOICES
+                      if self.offset_checks[minutes].isChecked()]
+            if not labels:
+                return "알람 시간 선택 필요"
+            return f"시작 {'·'.join(labels)} 알람"
+        when = self.alarm_time_picker.time_value().strftime("%H:%M")
+        repeat_type = self.alarm_repeat_combo.currentData()
+        if repeat_type == "daily":
+            return f"매일 {when} 알람"
+        if repeat_type == "period":
+            return f"기간 동안 매일 {when} 알람"
+        return f"{when} 한 번 알람"
+
+    def _update_repeat_alarm_summary(self, *_args) -> None:
+        if not hasattr(self, "repeat_alarm_summary"):
+            return
+        self.repeat_alarm_summary.setText(
+            f"🔁 {self._repeat_summary_text()}"
+            f"  ·  ⏰ {self._alarm_summary_text()}")
+
+    def _default_alarm_offset(self) -> int:
+        """설정의 새 일정 기본 알람 시점 (분, 기본 정시=0)."""
+        value = self._opt("default_alarm_offset", 0)
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 0
+        return value if value in dict(
+            (minutes, label) for label, minutes in OFFSET_CHOICES) else 0
+
+    def _build_repeat_section(self, chosen: date) -> QWidget:
+        section = QWidget()
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel("<b>🔁 반복</b>")
+        layout.addWidget(heading)
 
         preset_row = QHBoxLayout()
         self.repeat_preset = QComboBox()
@@ -343,6 +477,7 @@ class EventDialog(QDialog):
 
         self.repeat_detail = QWidget()
         detail = QFormLayout(self.repeat_detail)
+        self.repeat_detail_form = detail
         detail.setContentsMargins(0, 4, 0, 0)
 
         self.freq_combo = QComboBox()
@@ -422,8 +557,9 @@ class EventDialog(QDialog):
         self.end_type.currentIndexChanged.connect(
             self._sync_repeat_detail)
 
+        layout.addStretch(1)
         self._load_repeat(chosen)
-        return group
+        return section
 
     def _load_repeat(self, chosen: date) -> None:
         event = self.event
@@ -519,14 +655,20 @@ class EventDialog(QDialog):
                   "weekly": "주마다", "monthly": "개월마다",
                   "yearly": "년마다"}.get(freq, "")
         self.interval_suffix.setText(suffix)
-        self.weekday_row_widget.setVisible(freq == "weekly")
-        self.monthly_row_widget.setVisible(freq == "monthly")
+        # 해당 없는 행은 라벨까지 숨겨 한눈에 보이게 한다.
+        form = getattr(self, "repeat_detail_form", None)
+        for widget, visible in (
+                (self.weekday_row_widget, freq == "weekly"),
+                (self.monthly_row_widget, freq == "monthly")):
+            widget.setVisible(visible)
+            if form is not None and hasattr(form, "setRowVisible"):
+                form.setRowVisible(widget, visible)
         nth_mode = self.monthly_mode.currentData() == "nth"
         self.nth_combo.setEnabled(nth_mode)
         self.monthly_weekday.setEnabled(nth_mode)
         end = self.end_type.currentData()
-        self.repeat_until_edit.setEnabled(end == "until")
-        self.repeat_count_spin.setEnabled(end == "count")
+        self.repeat_until_edit.setVisible(end == "until")
+        self.repeat_count_spin.setVisible(end == "count")
 
     def _build_rule(self) -> Optional[dict]:
         if self._preset_key() == "none":
@@ -559,19 +701,22 @@ class EventDialog(QDialog):
 
     # -- 알람 UI --------------------------------------------------------------
 
-    def _build_alarm_group(self, chosen: date) -> QWidget:
-        group = QGroupBox("알람")
-        layout = QVBoxLayout(group)
+    def _build_alarm_section(self, chosen: date) -> QWidget:
+        section = QWidget()
+        layout = QVBoxLayout(section)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel("<b>⏰ 알람</b>"))
 
         self.alarm_check = QCheckBox("알람 사용")
         layout.addWidget(self.alarm_check)
 
         mode_row = QHBoxLayout()
+        self.alarm_mode_offset = QRadioButton("일정 시작 기준")
         self.alarm_mode_absolute = QRadioButton("지정 시각")
-        self.alarm_mode_offset = QRadioButton("일정 시작 전")
-        self.alarm_mode_absolute.setChecked(True)
-        mode_row.addWidget(self.alarm_mode_absolute)
+        # 기본은 일정 시작 기준(정시)이다.
+        self.alarm_mode_offset.setChecked(True)
         mode_row.addWidget(self.alarm_mode_offset)
+        mode_row.addWidget(self.alarm_mode_absolute)
         mode_row.addStretch(1)
         layout.addLayout(mode_row)
 
@@ -614,14 +759,17 @@ class EventDialog(QDialog):
             offset_layout.addWidget(check, i // 3, i % 3)
         layout.addWidget(self.offset_widget)
 
+        layout.addStretch(1)
         self.alarm_check.toggled.connect(self._sync_alarm_enabled)
         self.alarm_mode_absolute.toggled.connect(
+            self._sync_alarm_enabled)
+        self.alarm_mode_offset.toggled.connect(
             self._sync_alarm_enabled)
         self.alarm_repeat_combo.currentIndexChanged.connect(
             self._sync_alarm_enabled)
         self._load_alarm()
         self._sync_alarm_enabled()
-        return group
+        return section
 
     def _sync_alarm_enabled(self, *_args) -> None:
         enabled = self.alarm_check.isChecked()
@@ -635,12 +783,18 @@ class EventDialog(QDialog):
         is_period = self.alarm_repeat_combo.currentData() == "period"
         self.period_start.setEnabled(enabled and is_period)
         self.period_end.setEnabled(enabled and is_period)
+        self._update_repeat_alarm_summary()
 
     def _load_alarm(self) -> None:
         if self.event is None:
-            # 새 일정: 알람 기본 켜짐 (설정에서 끌 수 있음)
+            # 새 일정: 알람 기본 켜짐 + 시작 기준 정시가 기본.
+            # 사용 여부와 시점은 설정에서 바꿀 수 있다.
             self.alarm_check.setChecked(
                 self._opt("alarm_default_on", True))
+            self.alarm_mode_offset.setChecked(True)
+            default_offset = self._default_alarm_offset()
+            for minutes, check in self.offset_checks.items():
+                check.setChecked(minutes == default_offset)
             return
         alarms = self.store.get_alarms(self.event.id)
         if not alarms:
@@ -765,11 +919,12 @@ class EventDialog(QDialog):
                     self.end_picker.set_time(end_dt.time())
                     self._programmatic = False
                 if not self._alarm_touched:
+                    # 알람은 일정 시작 기준(기본 정시)으로 맞춘다.
                     self.alarm_check.setChecked(True)
-                    self.alarm_mode_absolute.setChecked(True)
-                    self._programmatic = True
-                    self.alarm_time_picker.set_time(detected)
-                    self._programmatic = False
+                    self.alarm_mode_offset.setChecked(True)
+                    default_offset = self._default_alarm_offset()
+                    for minutes, check in self.offset_checks.items():
+                        check.setChecked(minutes == default_offset)
                     self._sync_alarm_enabled()
         # 회의 등 키워드 -> 정시/10분/30분/1시간 전 알람
         if self._opt("opt_meeting_alarm", True) and not self._alarm_touched:

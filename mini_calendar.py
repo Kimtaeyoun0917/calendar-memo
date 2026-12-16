@@ -30,6 +30,7 @@ from theme import DARK, LIGHT, event_colors
 class MiniCalendar(QWidget):
     add_requested = pyqtSignal(date)
     edit_requested = pyqtSignal(int)
+    context_requested = pyqtSignal(int, object)
     visibility_changed = pyqtSignal(bool)
 
     def __init__(self, store: Store, settings, font_pt: int = 10,
@@ -85,6 +86,10 @@ class MiniCalendar(QWidget):
 
         self.event_list = QListWidget()
         self.event_list.itemDoubleClicked.connect(self._edit_selected)
+        self.event_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.event_list.customContextMenuRequested.connect(
+            self._on_context_requested)
         layout.addWidget(self.event_list, stretch=1)
 
         add_btn = QPushButton("＋ 이 날짜에 일정 추가")
@@ -207,6 +212,15 @@ class MiniCalendar(QWidget):
         event_id = item.data(Qt.ItemDataRole.UserRole)
         if event_id is not None:
             self.edit_requested.emit(event_id)
+
+    def _on_context_requested(self, pos) -> None:
+        item = self.event_list.itemAt(pos)
+        if item is None:
+            return
+        event_id = item.data(Qt.ItemDataRole.UserRole)
+        if event_id is not None:
+            self.context_requested.emit(
+                event_id, self.event_list.mapToGlobal(pos))
 
     def _apply_always_top(self, on_top: bool) -> None:
         self.settings.setValue("mini_always_top", on_top)
