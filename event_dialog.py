@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import QDate, Qt, QTime
+from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtGui import (
     QColor,
     QKeySequence,
@@ -1032,6 +1032,10 @@ class EventDialog(QDialog):
             QMessageBox.warning(self, "제목 없음", "일정 제목을 입력하세요.")
             self.title_edit.setFocus()
             return
+
+        # 제목 입력 후 포커스 이동 없이 바로 저장해도
+        # 시간·키워드 자동 인식이 적용되게 한다.
+        self._apply_title_smart()
 
         day = self._chosen_date()
         all_day = self.all_day_check.isChecked()

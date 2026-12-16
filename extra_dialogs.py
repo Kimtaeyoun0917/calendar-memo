@@ -185,7 +185,7 @@ class SettingsDialog(QDialog):
         self._set_holiday_status(holiday_last_updated)
         self.holiday_update_btn = QPushButton("공휴일 지금 업데이트")
         self.holiday_update_btn.setEnabled(
-            holiday_update_callback is not None)
+            self.holiday_update_callback is not None)
         self.holiday_update_btn.clicked.connect(
             self._request_holiday_update)
         holiday_row.addWidget(self.holiday_status, stretch=1)
