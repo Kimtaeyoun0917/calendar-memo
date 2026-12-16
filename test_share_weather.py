@@ -13,9 +13,11 @@ from unittest import mock
 
 import share
 import weather
-from share import (build_share_html, build_share_payload,
+from share import (build_multi_share_html, build_multi_share_payload,
+                   build_share_html, build_share_payload,
                    build_share_text, events_to_ics, parse_ics,
-                   parse_share_payload, payload_to_json,
+                   parse_share_payload, payload_entries,
+                   payload_to_json,
                    repeat_rule_to_rrule, rrule_to_repeat_rule)
 from weather import (fetch_forecast, geocode, get_weather, load_weather_cache,
                      parse_forecast, save_weather_cache, weather_label)
@@ -213,6 +215,67 @@ def test_share_import_roundtrip():
         except ValueError:
             raised = True
         check("공유 파일이 아니면 거부", raised)
+
+
+def test_multi_share():
+    print("[여러 일정 공유 / 반영·보기 전용 / ICS]")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        note = tmp_path / "자료.txt"
+        note.write_text("자료 내용", encoding="utf-8")
+        first = make_event(title="첫 일정", date="2026-12-17")
+        second = make_event(id=8, title="둘째 일정", date="2026-12-18",
+                            start_time="14:00", end_time="15:00")
+        items = [
+            {"event": first,
+             "attachments": [{"filename": "자료.txt", "path": note,
+                              "is_image": False}],
+             "alarms": [{"alarm_time": "09:50", "repeat_type": "once",
+                         "start_date": "2026-12-17", "end_date": None,
+                         "enabled": True, "offset_minutes": 10}]},
+            {"event": second, "attachments": [], "alarms": []},
+        ]
+        payload, warnings = build_multi_share_payload(items)
+        check("여러 일정 페이로드 버전·건수",
+              payload["version"] == 2 and len(payload["events"]) == 2
+              and warnings == [])
+        restored = parse_share_payload(payload_to_json(payload))
+        entries = payload_entries(restored)
+        check("여러 일정 왕복",
+              [e["event"]["title"] for e in entries]
+              == ["첫 일정", "둘째 일정"]
+              and entries[0]["alarms"][0]["offset_minutes"] == 10
+              and base64.b64decode(
+                  entries[0]["attachments"][0]["data_base64"])
+              == note.read_bytes())
+        check("이전 버전 호환 필드",
+              restored["event"]["title"] == "첫 일정")
+
+        document, warnings = build_multi_share_html(
+            items, title="일정 2개 공유")
+        check("공유 페이지 일정 목록·전체 반영",
+              "일정 목록" in document and "캘린더에 모두 반영" in document
+              and "첫 일정" in document and "둘째 일정" in document)
+        check("공유 페이지 개별 반영",
+              document.count("이 일정만 캘린더에 반영") == 2)
+        check("공유 페이지 보기 전용 옵션",
+              "보기만 하기" in document and "보기 전용" in document)
+        check("공유 페이지 ICS 포함",
+              "휴대폰 캘린더용 ICS 받기" in document
+              and document.count("BEGIN:VEVENT") == 2)
+        check("공유 페이지 첨부 다운로드 유지",
+              'download="자료.txt"' in document)
+        from_html = parse_share_payload(document)
+        check("공유 HTML에서 여러 일정 복원",
+              len(payload_entries(from_html)) == 2)
+
+        single, _ = build_share_html(first, [], [])
+        check("단일 공유 반영·보기 전용·ICS",
+              "캘린더에 반영" in single and "보기만 하기" in single
+              and "휴대폰 캘린더용 ICS 받기" in single
+              and single.count("BEGIN:VEVENT") == 1)
+        check("단일 공유 페이로드 항목 1개",
+              len(payload_entries(parse_share_payload(single))) == 1)
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +558,7 @@ def main():
     test_share_text()
     test_share_html()
     test_share_import_roundtrip()
+    test_multi_share()
     test_rrule_roundtrip()
     test_ics_roundtrip()
     test_parse_ics_external()

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+from datetime import date, timedelta
+
+from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtGui import QFont, QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -151,6 +154,26 @@ class SettingsDialog(QDialog):
         self.mini_top_check = self._check(
             "미니 달력 항상 위에 표시", "mini_always_top", True)
         form.addRow("", self.mini_top_check)
+        self.mini_position_combo = QComboBox()
+        for label, key in [("마우스 위치에 표시", "cursor"),
+                           ("마지막 위치에 표시", "last")]:
+            self.mini_position_combo.addItem(label, key)
+        current_mini_pos = self.settings.value(
+            "mini_position_mode", "cursor", type=str)
+        for i in range(self.mini_position_combo.count()):
+            if self.mini_position_combo.itemData(i) == current_mini_pos:
+                self.mini_position_combo.setCurrentIndex(i)
+        form.addRow("미니 달력 표시 위치", self.mini_position_combo)
+        form.addRow("", _hint(
+            "단축키로 미니 달력을 불러올 때 마우스 커서 위치에 "
+            "띄울지, 마지막으로 둔 위치에 띄울지 정합니다."))
+        self.snap_check = self._check(
+            "메인 창을 모니터 가장자리에 붙이기 (스냅)",
+            "opt_window_snap", True)
+        form.addRow("", self.snap_check)
+        form.addRow("", _hint(
+            "메인 창을 모니터 벽 가까이 가져가면 벽에 붙습니다. "
+            "창 위치는 저장되어 다음에 불러와도 그 자리에서 뜹니다."))
 
         self.autostart_check = QCheckBox(
             "윈도우 시작 시 자동 실행 (트레이로 시작)")
@@ -220,6 +243,31 @@ class SettingsDialog(QDialog):
             "새 일정 시작 시간은 현재 시간 +10분, 알람은 위 시점이 "
             "기본입니다. 일정 추가 창의 반복·알람 영역에서 "
             "일정마다 바꿀 수 있습니다."))
+
+        # 알람 표시 방식
+        form.addRow(QLabel("<b>알람 표시 방식</b>"))
+        self.alarm_display_combo = QComboBox()
+        for label, key in [
+                ("팝업창 (최상단, 닫을 때까지 유지)", "popup"),
+                ("알림창 (오른쪽 아래, 몇 초 뒤 사라짐)", "toast")]:
+            self.alarm_display_combo.addItem(label, key)
+        current_display = self.settings.value(
+            "alarm_display_mode", "popup", type=str)
+        for i in range(self.alarm_display_combo.count()):
+            if self.alarm_display_combo.itemData(i) == current_display:
+                self.alarm_display_combo.setCurrentIndex(i)
+        form.addRow("알람 표시", self.alarm_display_combo)
+        self.alarm_toast_spin = QSpinBox()
+        self.alarm_toast_spin.setRange(3, 60)
+        self.alarm_toast_spin.setSuffix(" 초")
+        self.alarm_toast_spin.setValue(self.settings.value(
+            "alarm_toast_seconds", 10, type=int))
+        form.addRow("알림창 지속 시간", self.alarm_toast_spin)
+        form.addRow("", _hint(
+            "팝업창은 어떤 창보다 위에 뜨고 확인하거나 미루기(5·10·"
+            "30분 뒤)를 누르기 전까지 사라지지 않습니다. 알림창은 "
+            "오른쪽 아래에 잠깐 떴다 사라지므로 놓칠 수 있습니다. "
+            "미루기를 누르면 창이 닫히고 그 시간 뒤 다시 울립니다."))
 
         # 일정 우클릭 동작
         form.addRow(QLabel("<b>일정 우클릭</b>"))
@@ -424,7 +472,7 @@ class SettingsDialog(QDialog):
         s.setValue("hotkey_mini", self._hotkey_text(self.hotkey_mini_edit))
         s.setValue("autostart", self.autostart_check.isChecked())
         for check in (self.tray_check, self.mini_top_check,
-                      self.korean_ime_check,
+                      self.snap_check, self.korean_ime_check,
                       self.show_count_check, self.weather_check,
                       self.natural_check, self.alarm_default_check,
                       self.title_time_check, self.meeting_check,
@@ -438,6 +486,12 @@ class SettingsDialog(QDialog):
                    self.default_alarm_offset_combo.currentData())
         s.setValue("right_click_action",
                    self.right_click_combo.currentData())
+        s.setValue("mini_position_mode",
+                   self.mini_position_combo.currentData())
+        s.setValue("alarm_display_mode",
+                   self.alarm_display_combo.currentData())
+        s.setValue("alarm_toast_seconds",
+                   self.alarm_toast_spin.value())
         s.setValue("meeting_keywords",
                    self.meeting_keywords_edit.text().strip())
         s.setValue("category_rules",
@@ -713,4 +767,197 @@ class EventDetailDialog(QDialog):
 
     def _choose(self, action: str) -> None:
         self.action = action
+        self.accept()
+
+
+class MultiShareDialog(QDialog):
+    """날짜 범위를 골라 여러 일정을 한 번에 공유할 목록을 정한다.
+
+    범위를 바꾸면 그 기간에 걸치는 일정이 체크 목록으로 다시 뜬다.
+    반복 일정은 한 번만 실리고 반복 규칙이 함께 공유된다.
+    """
+
+    def __init__(self, store: Store, start: date, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("여러 일정 한 번에 공유")
+        self.setMinimumSize(480, 520)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "공유할 날짜 범위를 고르고, 보낼 일정에 체크하세요. "
+            "받는 사람은 전체 반영·개별 반영·보기만 하기를 "
+            "고를 수 있습니다."))
+        range_row = QHBoxLayout()
+        self.start_edit = QDateEdit(
+            QDate(start.year, start.month, start.day))
+        self.start_edit.setCalendarPopup(True)
+        self.start_edit.setDisplayFormat("yyyy-MM-dd")
+        end = start + timedelta(days=6)
+        self.end_edit = QDateEdit(QDate(end.year, end.month, end.day))
+        self.end_edit.setCalendarPopup(True)
+        self.end_edit.setDisplayFormat("yyyy-MM-dd")
+        range_row.addWidget(QLabel("시작"))
+        range_row.addWidget(self.start_edit)
+        range_row.addWidget(QLabel("끝"))
+        range_row.addWidget(self.end_edit)
+        range_row.addStretch(1)
+        layout.addLayout(range_row)
+
+        self.event_list = QListWidget()
+        layout.addWidget(self.event_list, stretch=1)
+
+        select_row = QHBoxLayout()
+        all_btn = QPushButton("모두 선택")
+        none_btn = QPushButton("모두 해제")
+        all_btn.clicked.connect(lambda: self._set_all(True))
+        none_btn.clicked.connect(lambda: self._set_all(False))
+        select_row.addWidget(all_btn)
+        select_row.addWidget(none_btn)
+        select_row.addStretch(1)
+        self.count_label = QLabel("")
+        select_row.addWidget(self.count_label)
+        layout.addLayout(select_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(
+            QDialogButtonBox.StandardButton.Ok).setText("공유 파일 만들기")
+        buttons.button(
+            QDialogButtonBox.StandardButton.Cancel).setText("취소")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.start_edit.dateChanged.connect(lambda _d: self._reload())
+        self.end_edit.dateChanged.connect(lambda _d: self._reload())
+        self.event_list.itemChanged.connect(
+            lambda _item: self._update_count())
+        self._reload()
+
+    def date_range(self) -> tuple[date, date]:
+        start = self.start_edit.date().toPyDate()
+        end = self.end_edit.date().toPyDate()
+        return (start, end) if start <= end else (end, start)
+
+    def _reload(self) -> None:
+        first, last = self.date_range()
+        by_date = self.store.events_between(first, last)
+        seen: dict[int, object] = {}
+        for day in sorted(by_date):
+            for ev in by_date[day]:
+                if ev.id is not None and ev.id not in seen:
+                    seen[ev.id] = ev
+        events = sorted(
+            seen.values(),
+            key=lambda ev: (ev.date, ev.start_time is None,
+                            ev.start_time))
+        self.event_list.blockSignals(True)
+        self.event_list.clear()
+        for ev in events:
+            when = ("종일" if ev.all_day or not ev.start_time
+                    else ev.start_time.strftime("%H:%M"))
+            item = QListWidgetItem(
+                f"{ev.date.isoformat()} {when}  {ev.title}")
+            item.setData(Qt.ItemDataRole.UserRole, ev.id)
+            item.setFlags(item.flags()
+                          | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.event_list.addItem(item)
+        self.event_list.blockSignals(False)
+        self._update_count()
+
+    def _set_all(self, checked: bool) -> None:
+        state = (Qt.CheckState.Checked if checked
+                 else Qt.CheckState.Unchecked)
+        for i in range(self.event_list.count()):
+            self.event_list.item(i).setCheckState(state)
+        self._update_count()
+
+    def selected_event_ids(self) -> list[int]:
+        ids = []
+        for i in range(self.event_list.count()):
+            item = self.event_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                ids.append(item.data(Qt.ItemDataRole.UserRole))
+        return ids
+
+    def _update_count(self) -> None:
+        self.count_label.setText(
+            f"{len(self.selected_event_ids())}개 선택됨")
+
+    def _on_accept(self) -> None:
+        if not self.selected_event_ids():
+            QMessageBox.warning(
+                self, "선택 없음", "공유할 일정을 하나 이상 고르세요.")
+            return
+        self.accept()
+
+
+class ImportShareDialog(QDialog):
+    """공유 파일의 일정 목록을 보여주고 반영할 것만 고르게 한다."""
+
+    def __init__(self, summaries: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("공유 일정 가져오기")
+        self.setMinimumSize(460, 420)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            f"공유받은 일정 {len(summaries)}개입니다. "
+            "내 캘린더에 반영할 일정에 체크하세요. "
+            "체크를 풀면 그 일정은 반영되지 않습니다."))
+        self.event_list = QListWidget()
+        for i, summary in enumerate(summaries):
+            item = QListWidgetItem(summary)
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setFlags(item.flags()
+                          | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.event_list.addItem(item)
+        layout.addWidget(self.event_list, stretch=1)
+
+        select_row = QHBoxLayout()
+        all_btn = QPushButton("모두 선택")
+        none_btn = QPushButton("모두 해제")
+        all_btn.clicked.connect(lambda: self._set_all(True))
+        none_btn.clicked.connect(lambda: self._set_all(False))
+        select_row.addWidget(all_btn)
+        select_row.addWidget(none_btn)
+        select_row.addStretch(1)
+        layout.addLayout(select_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(
+            QDialogButtonBox.StandardButton.Ok).setText("선택한 일정 반영")
+        buttons.button(
+            QDialogButtonBox.StandardButton.Cancel).setText("반영 안 함")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _set_all(self, checked: bool) -> None:
+        state = (Qt.CheckState.Checked if checked
+                 else Qt.CheckState.Unchecked)
+        for i in range(self.event_list.count()):
+            self.event_list.item(i).setCheckState(state)
+
+    def selected_indexes(self) -> list[int]:
+        indexes = []
+        for i in range(self.event_list.count()):
+            item = self.event_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                indexes.append(item.data(Qt.ItemDataRole.UserRole))
+        return indexes
+
+    def _on_accept(self) -> None:
+        if not self.selected_indexes():
+            QMessageBox.warning(
+                self, "선택 없음",
+                "반영할 일정을 하나 이상 고르거나, "
+                "반영하지 않으려면 취소를 누르세요.")
+            return
         self.accept()

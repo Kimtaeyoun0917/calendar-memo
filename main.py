@@ -54,8 +54,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from alarm import AlarmScheduler
-from autostart import MINIMIZED_ARG, set_autostart
+from alarm import DISPLAY_POPUP, AlarmScheduler
+from autostart import (
+    MINIMIZED_ARG,
+    register_file_association,
+    set_autostart,
+)
 from backup import (
     PENDING_SETTINGS_NAME,
     BackupError,
@@ -80,6 +84,8 @@ from db import Alarm, Event, Store, default_data_dir, \
 from event_dialog import EventDialog
 from extra_dialogs import (
     EventDetailDialog,
+    ImportShareDialog,
+    MultiShareDialog,
     SearchDialog,
     SettingsDialog,
     TrashDialog,
@@ -98,12 +104,26 @@ from help_dialog import HelpDialog
 from hotkeys import GlobalHotkeys, bring_to_front
 from ime import KoreanImeHelper
 from mini_calendar import MiniCalendar
-from share import build_share_html, build_share_text, events_to_ics, \
-    parse_ics, parse_share_payload
+from share import (
+    build_multi_share_html,
+    build_share_html,
+    build_share_text,
+    events_to_ics,
+    parse_ics,
+    parse_share_payload,
+    payload_entries,
+)
 from smart import find_conflicts, parse_natural
 from theme import apply_theme, current as current_theme, event_colors, \
     scaled
 from weather import geocode, get_weather, weather_label
+from window_placement import (
+    available_screen_rects,
+    clamp_rect_to_screen,
+    is_rect_visible,
+    screen_for_rect,
+    snap_rect,
+)
 
 WEEKDAY_NAMES = ["월", "화", "수", "목", "금", "토", "일"]
 BLUE = "#2563eb"
@@ -354,6 +374,20 @@ class MainWindow(QMainWindow):
         self.resize(980, 900)
         # 상단 한 줄이 압축 모드로 줄어들 수 있게 최소 너비를 낮게 잡는다
         self.setMinimumWidth(scaled(470, self.font_pt))
+        # 사용자가 정한 창 위치·크기를 복원한다. 모니터 구성이 바뀌어
+        # 화면 밖에 있으면 주 모니터 안으로 되돌린다.
+        self._snapping = False
+        self._geometry_save_timer = QTimer(self)
+        self._geometry_save_timer.setSingleShot(True)
+        self._geometry_save_timer.setInterval(500)
+        self._geometry_save_timer.timeout.connect(
+            self._save_main_geometry)
+        saved_geometry = self.settings.value("main_geometry")
+        if saved_geometry is not None:
+            run_guarded("메인 창 위치 복원",
+                        lambda: self.restoreGeometry(saved_geometry))
+            run_guarded("메인 창 화면 안 보정",
+                        self._ensure_on_screen)
 
         # 달력을 먼저 만든다. 제목/하단 바가 버튼 연결 시
         # self.calendar를 즉시 참조하므로 순서가 바뀌면 안 된다.
@@ -479,7 +513,11 @@ class MainWindow(QMainWindow):
         self.scheduler = AlarmScheduler(
             store, parent=self, on_alarm=self._tray_notify,
             font_pt_provider=lambda: self.font_pt + 1,
-            theme_provider=lambda: self.theme.dark)
+            theme_provider=lambda: self.theme.dark,
+            display_mode_provider=lambda: self.settings.value(
+                "alarm_display_mode", DISPLAY_POPUP, type=str),
+            toast_seconds_provider=lambda: self.settings.value(
+                "alarm_toast_seconds", 10, type=int))
         self.scheduler.start()
 
         self.holiday_timer = QTimer(self)
@@ -895,6 +933,7 @@ class MainWindow(QMainWindow):
             self._update_header_compact()
         if hasattr(self, "event_scroll"):
             self._relayout_cards()
+        self._schedule_geometry_save()
 
     # -- 날짜 선택 / 일정 카드 --------------------------------------------------
 
@@ -1412,18 +1451,25 @@ class MainWindow(QMainWindow):
         self.refresh()
         self._select_card(event_id)
 
+    def _share_item(self, event) -> dict:
+        """공유 빌더에 넘길 일정 한 건(첨부·알람 포함)을 만든다."""
+        return {
+            "event": event_to_dict(event),
+            "attachments": [{
+                "filename": att.filename,
+                "path": str(self.store.attachment_path(att)),
+                "is_image": att.is_image,
+            } for att in self.store.list_attachments(event.id)],
+            "alarms": self.store.get_alarms(event.id),
+        }
+
     def _share_event_html(self, event_id: int) -> None:
         event = self.store.get_event(event_id)
         if event is None:
             return
-        attachments = [{
-            "filename": att.filename,
-            "path": str(self.store.attachment_path(att)),
-            "is_image": att.is_image,
-        } for att in self.store.list_attachments(event_id)]
+        item = self._share_item(event)
         html, warnings = build_share_html(
-            event_to_dict(event), attachments,
-            self.store.get_alarms(event_id))
+            item["event"], item["attachments"], item["alarms"])
         safe = "".join(c for c in event.title
                        if c not in '\\/:*?"<>|').strip()
         path, _ = QFileDialog.getSaveFileName(
@@ -1433,11 +1479,43 @@ class MainWindow(QMainWindow):
             return
         Path(path).write_text(html, encoding="utf-8")
         message = (f"공유 파일을 만들었습니다.\n{path}\n"
-                   "프로그램이 없는 사람도 브라우저로 열 수 있고, "
-                   "첨부파일은 하나씩 다운로드할 수 있어요.\n"
-                   "CalendarMemo를 쓰는 사람은 이 파일을 앱 창에 "
-                   "드래그하거나 옵션 → 공유 파일 가져오기로 "
-                   "일정을 그대로 추가할 수 있습니다.")
+                   "받는 사람은 보기만 할 수도 있고, "
+                   "\"캘린더에 반영\" 버튼으로 자기 CalendarMemo에 "
+                   "추가하거나 ICS로 휴대폰 캘린더에 넣을 수 있어요.\n"
+                   "첨부파일은 하나씩 다운로드할 수 있습니다.")
+        if warnings:
+            message += "\n\n주의:\n" + "\n".join(warnings)
+        QMessageBox.information(self, "공유 완료", message)
+
+    def _share_multiple_events(self) -> None:
+        """날짜 범위를 골라 여러 일정을 한 파일로 공유한다."""
+        dialog = MultiShareDialog(
+            self.store, self.calendar.selected, parent=self)
+        if dialog.exec() != MultiShareDialog.DialogCode.Accepted:
+            return
+        items = []
+        for event_id in dialog.selected_event_ids():
+            event = self.store.get_event(event_id)
+            if event is not None:
+                items.append(self._share_item(event))
+        if not items:
+            return
+        first, last = dialog.date_range()
+        title = (f"일정 {len(items)}개 공유 "
+                 f"({first.isoformat()} ~ {last.isoformat()})")
+        html, warnings = build_multi_share_html(items, title=title)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "여러 일정 공유 HTML 저장",
+            f"일정공유-{first:%Y%m%d}-{last:%Y%m%d}.html",
+            "HTML 파일 (*.html)")
+        if not path:
+            return
+        Path(path).write_text(html, encoding="utf-8")
+        message = (f"일정 {len(items)}개를 한 파일로 공유했습니다.\n"
+                   f"{path}\n"
+                   "받는 사람은 일정 목록을 보고 전체 반영·"
+                   "개별 반영·보기만 하기를 고를 수 있고, "
+                   "ICS로 휴대폰 캘린더에도 넣을 수 있어요.")
         if warnings:
             message += "\n\n주의:\n" + "\n".join(warnings)
         QMessageBox.information(self, "공유 완료", message)
@@ -1478,51 +1556,61 @@ class MainWindow(QMainWindow):
             "그래도 추가할까요?")
         return answer == QMessageBox.StandardButton.Yes
 
-    def _import_share_file(self, path=None) -> bool:
-        """공유 HTML/가져오기 파일(.cmemo)의 일정을 앱에 추가한다."""
-        if not path:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "공유 파일 가져오기", "",
-                "공유 파일 (*.html *.htm *.cmemo *.json);;"
-                "모든 파일 (*)")
-            if not path:
-                return False
-        try:
-            payload = parse_share_payload(Path(path).read_bytes())
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(
-                self, "가져오기 실패",
-                f"공유 파일을 읽지 못했습니다.\n{exc}")
-            return False
-
-        event = event_from_dict(payload.get("event") or {})
-        attachments = payload.get("attachments") or []
-        alarms_data = payload.get("alarms") or []
+    @staticmethod
+    def _share_entry_summary(entry: dict) -> str:
+        event = event_from_dict(entry.get("event") or {})
         time_label = ("종일" if event.all_day or event.start_time is None
                       else event.start_time.strftime("%H:%M")
                       + (f" ~ {event.end_time.strftime('%H:%M')}"
                          if event.end_time else ""))
-        summary = [
-            f"제목: {event.title}",
-            f"날짜: {event.date.isoformat()} {time_label}",
-        ]
-        if event.location:
-            summary.append(f"장소: {event.location}")
+        parts = [f"{event.date.isoformat()} {time_label}  {event.title}"]
+        attachments = entry.get("attachments") or []
         if attachments:
-            names = ", ".join(
-                str(a.get("filename") or "첨부파일")
-                for a in attachments if isinstance(a, dict))
-            summary.append(f"첨부파일 {len(attachments)}개: {names}")
-        if alarms_data:
-            summary.append(f"알람 {len(alarms_data)}개")
+            parts.append(f"첨부 {len(attachments)}개")
+        alarms = entry.get("alarms") or []
+        if alarms:
+            parts.append(f"알람 {len(alarms)}개")
+        return " · ".join(parts)
+
+    def _confirm_import_conflicts(self, events: list) -> bool:
+        """가져올 일정들과 겹치는 기존 일정을 한 번에 알린다.
+
+        차단하지 않는다. 겹치는 목록을 보여준 뒤 그래도 반영하겠다고
+        하면 True를 반환한다.
+        """
+        if not self.settings.value("opt_conflict_warn", True, type=bool):
+            return True
+        lines: list[str] = []
+        for event in events:
+            conflicts = find_conflicts(
+                self.store.events_on(event.date), event.date,
+                None if event.all_day else event.start_time,
+                None if event.all_day else event.end_time,
+                exclude_id=event.id)
+            for c in conflicts:
+                when = (c.start_time.strftime("%H:%M")
+                        if c.start_time else "종일")
+                lines.append(
+                    f"· {event.date.isoformat()} {when} {c.title} "
+                    f"(가져올 일정: {event.title})")
+        if not lines:
+            return True
         answer = QMessageBox.question(
-            self, "공유 일정 가져오기",
-            "\n".join(summary)
-            + "\n\n이 일정을 내 달력에 추가할까요?")
-        if answer != QMessageBox.StandardButton.Yes:
-            return False
-        if not self._confirm_time_conflicts(event):
-            return False
+            self, "같은 시간대 일정 알림",
+            "이 시간에 이미 다른 일정이 있습니다.\n"
+            + "\n".join(lines)
+            + "\n\n같은 시간에 다른 일정도 추가할 수 있습니다. "
+            "그래도 반영할까요?")
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _import_one_entry(self, entry: dict) -> int:
+        """공유 일정 한 건을 DB에 넣고 새 id를 반환한다.
+
+        첨부가 손상됐으면 ValueError를 던지고 일정을 만들지 않는다.
+        """
+        event = event_from_dict(entry.get("event") or {})
+        attachments = entry.get("attachments") or []
+        alarms_data = entry.get("alarms") or []
 
         # 첨부 데이터를 먼저 검증해, 깨진 파일이면 일정을 만들지 않는다
         decoded: list[tuple[str, bytes]] = []
@@ -1534,17 +1622,12 @@ class MainWindow(QMainWindow):
             try:
                 data = base64.b64decode(
                     str(item.get("data_base64") or ""), validate=True)
-            except (ValueError, TypeError):
-                QMessageBox.warning(
-                    self, "가져오기 실패",
-                    f"첨부파일 데이터가 손상됐습니다: {filename}")
-                return False
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"첨부파일 데이터가 손상됐습니다: {filename}") from exc
             expected = item.get("sha256")
             if expected and hashlib.sha256(data).hexdigest() != expected:
-                QMessageBox.warning(
-                    self, "가져오기 실패",
-                    f"첨부파일이 손상됐습니다: {filename}")
-                return False
+                raise ValueError(f"첨부파일이 손상됐습니다: {filename}")
             decoded.append((filename, data))
 
         new_id = self.store.add_event(event)
@@ -1569,11 +1652,13 @@ class MainWindow(QMainWindow):
                     str(item.get("alarm_time") or "09:00"))
             except ValueError:
                 continue
+
             def _opt_date(value):
                 try:
                     return date.fromisoformat(str(value)) if value else None
                 except ValueError:
                     return None
+
             offset = item.get("offset_minutes")
             alarms.append(Alarm(
                 id=None, event_id=new_id, alarm_time=alarm_time,
@@ -1587,13 +1672,93 @@ class MainWindow(QMainWindow):
             ))
         if alarms:
             self.store.set_alarms(new_id, alarms)
+        return new_id
 
-        self.calendar.select(event.date, emit=False)
+    def _import_share_file(self, path=None) -> bool:
+        """공유 HTML/가져오기 파일(.cmemo)의 일정을 앱에 추가한다.
+
+        여러 일정이 든 파일이면 반영할 일정을 골라 한 번에 넣는다.
+        """
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "공유 파일 가져오기", "",
+                "공유 파일 (*.html *.htm *.cmemo *.json);;"
+                "모든 파일 (*)")
+            if not path:
+                return False
+        try:
+            payload = parse_share_payload(Path(path).read_bytes())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self, "가져오기 실패",
+                f"공유 파일을 읽지 못했습니다.\n{exc}")
+            return False
+
+        entries = payload_entries(payload)
+        if len(entries) == 1:
+            entry = entries[0]
+            event = event_from_dict(entry.get("event") or {})
+            attachments = entry.get("attachments") or []
+            alarms_data = entry.get("alarms") or []
+            time_label = ("종일" if event.all_day
+                          or event.start_time is None
+                          else event.start_time.strftime("%H:%M")
+                          + (f" ~ {event.end_time.strftime('%H:%M')}"
+                             if event.end_time else ""))
+            summary = [
+                f"제목: {event.title}",
+                f"날짜: {event.date.isoformat()} {time_label}",
+            ]
+            if event.location:
+                summary.append(f"장소: {event.location}")
+            if attachments:
+                names = ", ".join(
+                    str(a.get("filename") or "첨부파일")
+                    for a in attachments if isinstance(a, dict))
+                summary.append(f"첨부파일 {len(attachments)}개: {names}")
+            if alarms_data:
+                summary.append(f"알람 {len(alarms_data)}개")
+            answer = QMessageBox.question(
+                self, "공유 일정 가져오기",
+                "\n".join(summary)
+                + "\n\n이 일정을 내 달력에 추가할까요?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            selected = entries
+        else:
+            dialog = ImportShareDialog(
+                [self._share_entry_summary(entry) for entry in entries],
+                parent=self)
+            if dialog.exec() != ImportShareDialog.DialogCode.Accepted:
+                return False
+            selected = [entries[i] for i in dialog.selected_indexes()]
+            if not selected:
+                return False
+
+        events = [event_from_dict(entry.get("event") or {})
+                  for entry in selected]
+        if not self._confirm_import_conflicts(events):
+            return False
+
+        imported_ids: list[int] = []
+        for entry in selected:
+            try:
+                imported_ids.append(self._import_one_entry(entry))
+            except ValueError as exc:
+                QMessageBox.warning(self, "가져오기 실패", str(exc))
+                if not imported_ids:
+                    return False
+                break
+
+        first_event = events[0]
+        self.calendar.select(first_event.date, emit=False)
         self.refresh()
-        self._select_card(new_id)
-        QMessageBox.information(
-            self, "가져오기 완료",
-            f"'{event.title}' 일정을 추가했습니다.")
+        self._select_card(imported_ids[0])
+        if len(imported_ids) == 1:
+            message = f"'{first_event.title}' 일정을 추가했습니다."
+        else:
+            message = f"일정 {len(imported_ids)}개를 추가했습니다."
+        QMessageBox.information(self, "가져오기 완료", message)
         return True
 
     # 공유 파일을 앱 창에 드래그&드롭해 가져오기
@@ -2184,7 +2349,13 @@ class MainWindow(QMainWindow):
                 self.mini.hide()
                 self.settings.setValue("mini_visible", False)
             else:
-                self.mini.show()
+                mode = self.settings.value(
+                    "mini_position_mode", "cursor", type=str)
+                if mode == "cursor":
+                    # 단축키로 불러오면 마우스 커서 위치에 띄운다.
+                    self.mini.show_at_cursor()
+                else:
+                    self.mini.show()
                 bring_to_front(
                     self.mini, topmost=self.mini.top_check.isChecked())
                 self.settings.setValue("mini_visible", True)
@@ -2247,6 +2418,15 @@ class MainWindow(QMainWindow):
         self.share_import_action.triggered.connect(
             lambda: self._import_share_file())
         menu.addAction(self.share_import_action)
+        self.multi_share_action = QAction(
+            "여러 일정 한 번에 공유 (날짜 범위)", self)
+        self.multi_share_action.setToolTip(
+            "날짜 범위를 골라 여러 일정을 한 파일로 공유합니다. "
+            "받는 사람은 전체 반영·개별 반영·보기만 하기를 "
+            "고를 수 있습니다.")
+        self.multi_share_action.triggered.connect(
+            self._share_multiple_events)
+        menu.addAction(self.multi_share_action)
         menu.addSeparator()
 
         self.backup_action = QAction("데이터 백업 (zip)", self)
@@ -2314,15 +2494,75 @@ class MainWindow(QMainWindow):
             self._restore_window()
 
     def _restore_window(self) -> None:
-        """단축키/트레이로 달력을 최상단에 끌어올린다."""
+        """단축키/트레이로 달력을 최상단에 끌어올린다.
+
+        위치는 사용자가 정해 둔 자리 그대로다(저장된 위치 복원).
+        """
         def _restore():
             if self.isMinimized():
                 self.showNormal()
+            elif not self.isVisible():
+                self.show()
+            self._ensure_on_screen()
             bring_to_front(self, flash=True)
 
         run_guarded("달력 창 복원", _restore)
 
+    # -- 창 위치 기억 / 모니터 벽 붙기(스냅) --------------------------------
+
+    def _ensure_on_screen(self) -> None:
+        """창이 지금 모니터 구성에서 보이지 않으면 화면 안으로 옮긴다."""
+        screens = available_screen_rects()
+        frame = self.frameGeometry()
+        if not screens or is_rect_visible(frame, screens):
+            return
+        screen = screen_for_rect(frame, screens) or screens[0]
+        clamped = clamp_rect_to_screen(frame, screen)
+        self.move(self.pos() + (clamped.topLeft() - frame.topLeft()))
+
+    def _save_main_geometry(self) -> None:
+        if self.isMinimized():
+            return
+        run_guarded(
+            "메인 창 위치 저장",
+            lambda: self.settings.setValue(
+                "main_geometry", self.saveGeometry()))
+
+    def _schedule_geometry_save(self) -> None:
+        timer = getattr(self, "_geometry_save_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _apply_snap(self) -> None:
+        """모니터 가장자리 가까이면 벽에 붙인다(설정에서 끌 수 있음)."""
+        if self._snapping or self.isMaximized() or self.isMinimized():
+            return
+        if not self.settings.value("opt_window_snap", True, type=bool):
+            return
+        frame = self.frameGeometry()
+        snapped = snap_rect(frame, available_screen_rects())
+        if snapped.topLeft() == frame.topLeft():
+            return
+        self._snapping = True
+        try:
+            self.move(self.pos()
+                      + (snapped.topLeft() - frame.topLeft()))
+        finally:
+            self._snapping = False
+
+    def moveEvent(self, event):  # noqa: N802 (Qt 이름)
+        super().moveEvent(event)
+        if not self._snapping:
+            run_guarded("창 가장자리 스냅", self._apply_snap)
+        self._schedule_geometry_save()
+
+    def hideEvent(self, event):  # noqa: N802 (Qt 이름)
+        # 트레이로 숨길 때도 위치를 저장해 다음 호출에서 같은 자리에 뜬다.
+        self._save_main_geometry()
+        super().hideEvent(event)
+
     def _save_window_state(self) -> None:
+        self._save_main_geometry()
         run_guarded(
             "미니 달력 상태 저장",
             lambda: self.settings.setValue(
@@ -2382,11 +2622,27 @@ class MainWindow(QMainWindow):
 SINGLE_INSTANCE_NAME = "CalendarMemo-single-instance"
 
 
-def _claim_single_instance(minimized: bool):
+def _share_path_from_args(argv: list[str]) -> str | None:
+    """명령줄 인자에서 공유 파일(.cmemo 등) 경로를 찾는다.
+
+    .cmemo 파일을 더블클릭하면 윈도우가 이 경로를 인자로 넘긴다.
+    """
+    for arg in argv:
+        if arg.startswith("-"):
+            continue
+        path = Path(arg)
+        if path.suffix.lower() in (".cmemo", ".html", ".htm", ".json") \
+                and path.is_file():
+            return str(path.resolve())
+    return None
+
+
+def _claim_single_instance(minimized: bool, import_path: str | None = None):
     """이미 실행 중이면 기존 창을 앞으로 부르고 None을 돌려준다.
 
     중복 실행되면 알람이 두 번 울리고 전역 단축키도 겹치므로,
     두 번째 실행은 기존 인스턴스에 신호만 보내고 종료한다.
+    공유 파일 경로가 있으면 기존 인스턴스가 가져오기를 시작한다.
     자동 실행(--minimized)으로 뜬 경우에는 창을 띄우지 않는다.
     로컬 소켓 확인이 실패하면 앱을 죽이지 않고 단일 실행 서버 없이
     계속 시작한다(기존 인스턴스를 종료시키는 일은 없다).
@@ -2397,10 +2653,13 @@ def _claim_single_instance(minimized: bool):
         socket = QLocalSocket()
         socket.connectToServer(SINGLE_INSTANCE_NAME)
         if socket.waitForConnected(300):
-            if not minimized:
+            if import_path:
+                socket.write(
+                    ("import:" + import_path).encode("utf-8"))
+            elif not minimized:
                 socket.write(b"show")
-                socket.flush()
-                socket.waitForBytesWritten(300)
+            socket.flush()
+            socket.waitForBytesWritten(300)
             socket.disconnectFromServer()
             return None
 
@@ -2416,6 +2675,7 @@ def _claim_single_instance(minimized: bool):
 
 def main() -> int:
     minimized = MINIMIZED_ARG in sys.argv[1:]
+    import_path = _share_path_from_args(sys.argv[1:])
     # 데이터 폴더를 알기 전 시작 오류도 기본 폴더 crash.log에 남긴다.
     configure_crash_logging(default_data_dir())
     app = SafeApplication(sys.argv)
@@ -2423,7 +2683,7 @@ def main() -> int:
     app.setOrganizationName("CalendarMemo")
     app.setQuitOnLastWindowClosed(False)
 
-    server = _claim_single_instance(minimized)
+    server = _claim_single_instance(minimized, import_path)
     if server is None:
         return 0
 
@@ -2455,7 +2715,14 @@ def main() -> int:
                 return
             try:
                 connection.waitForReadyRead(300)
-                if b"show" in bytes(connection.readAll()):
+                data = bytes(connection.readAll())
+                if data.startswith(b"import:"):
+                    path = data[len(b"import:"):].decode(
+                        "utf-8", errors="replace").strip()
+                    window._restore_window()
+                    if path:
+                        window._import_share_file(path)
+                elif b"show" in data:
                     window._restore_window()
             finally:
                 connection.disconnectFromServer()
@@ -2470,9 +2737,16 @@ def main() -> int:
             lambda: set_autostart(True)
             if window.settings.value("autostart", False, type=bool)
             else None)
+        # .cmemo 더블클릭으로 앱이 열리며 가져오기를 시작하게 연결한다.
+        run_guarded("공유 파일 연결 등록", register_file_association)
 
-    if not minimized or window.tray is None:
+    if not minimized or window.tray is None or import_path:
         window.show()
+    if import_path:
+        QTimer.singleShot(
+            300, lambda: run_guarded(
+                "공유 파일 인자 가져오기",
+                lambda: window._import_share_file(import_path)))
     return app.exec()
 
 

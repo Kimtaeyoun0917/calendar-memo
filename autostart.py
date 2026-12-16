@@ -74,3 +74,56 @@ def set_autostart(enabled: bool) -> tuple[bool, str]:
     except OSError as exc:
         return False, str(exc)
     return True, ""
+
+
+# ---------------------------------------------------------------------------
+# 공유 파일(.cmemo) 연결: 더블클릭하면 앱이 열리며 가져오기를 시작한다
+# ---------------------------------------------------------------------------
+
+FILE_ASSOC_EXT = ".cmemo"
+FILE_ASSOC_PROGID = "CalendarMemo.ShareFile"
+
+
+def build_open_command(executable: str, script_path: str | None = None,
+                       frozen: bool = False) -> str:
+    """파일 연결에 넣을 명령 문자열. %1 자리에 파일 경로가 들어간다."""
+    if frozen or not script_path:
+        return f'"{executable}" "%1"'
+    directory, basename = ntpath.split(executable)
+    if basename.lower() == "python.exe":
+        executable = ntpath.join(directory, "pythonw.exe")
+    return f'"{executable}" "{script_path}" "%1"'
+
+
+def register_file_association() -> tuple[bool, str]:
+    """HKCU에 .cmemo 연결을 등록한다(관리자 권한 불필요).
+
+    실행할 때마다 현재 exe 경로로 다시 써서 파일을 옮겨도 고쳐진다.
+    윈도우가 아니면 조용히 실패를 돌려준다.
+    """
+    if sys.platform != "win32":
+        return False, "윈도우에서만 사용할 수 있습니다."
+    import winreg
+
+    frozen = bool(getattr(sys, "frozen", False))
+    script = str(Path(__file__).resolve().with_name("main.py"))
+    command = build_open_command(sys.executable, script, frozen=frozen)
+    try:
+        with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER,
+                rf"Software\Classes\{FILE_ASSOC_EXT}") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ,
+                              FILE_ASSOC_PROGID)
+        with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER,
+                rf"Software\Classes\{FILE_ASSOC_PROGID}") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ,
+                              "CalendarMemo 공유 일정")
+        with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER,
+                rf"Software\Classes\{FILE_ASSOC_PROGID}"
+                r"\shell\open\command") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, command)
+    except OSError as exc:
+        return False, str(exc)
+    return True, ""

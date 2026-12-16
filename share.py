@@ -296,6 +296,18 @@ figure .download { margin-top: 8px; }
   background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
   font-size: 14px; }
 .warnings ul { margin: 4px 0 0; padding-left: 18px; }
+.card + .card { margin-top: 20px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+.secondary { display: inline-block; padding: 7px 14px;
+  border-radius: 999px; background: #ffffff; color: #1d4ed8;
+  border: 1px solid #93c5fd; font-size: 14px; font-weight: 700;
+  white-space: nowrap; cursor: pointer; }
+.secondary:hover { background: #dbeafe; }
+.view-only-note { display: none; margin-top: 16px; padding: 12px 16px;
+  border-radius: 12px; background: #f9fafb; border: 1px solid #e5e7eb;
+  color: #374151; font-size: 14px; }
+.event-apply { margin-top: 16px; }
+.summary-list { margin: 8px 0 0; padding-left: 20px; color: #374151; }
 footer { max-width: 640px; margin: 16px auto 0; text-align: center;
   color: #9ca3af; font-size: 12px; }
 a { color: #1d4ed8; }
@@ -303,7 +315,8 @@ a { color: #1d4ed8; }
 
 
 SHARE_FORMAT = "calendarmemo-share"
-SHARE_VERSION = 1
+SHARE_VERSION = 1          # 일정 하나
+SHARE_MULTI_VERSION = 2    # 여러 일정 (events 목록)
 # 이보다 큰 첨부는 공유 페이지에서 브라우저 다운로드 주의 문구를 띄운다
 LARGE_ATTACHMENT_BYTES = 5 * 1024 * 1024
 
@@ -445,6 +458,51 @@ def build_share_payload(event: dict, attachments: list[dict],
     return payload, warnings
 
 
+def build_multi_share_payload(items: list[dict],
+                              ) -> tuple[dict, list[str]]:
+    """여러 일정을 한 번에 공유하는 payload(버전 2)를 만든다.
+
+    items: [{"event": dict, "attachments": [...], "alarms": [...]}, ...]
+    """
+    entries: list[dict] = []
+    warnings: list[str] = []
+    for item in items or []:
+        item = item or {}
+        single, item_warnings = build_share_payload(
+            item.get("event") or {}, item.get("attachments") or [],
+            item.get("alarms"))
+        entries.append({
+            "event": single["event"],
+            "alarms": single["alarms"],
+            "attachments": single["attachments"],
+        })
+        title = single["event"].get("title") or "(제목 없음)"
+        warnings.extend(f"[{title}] {w}" for w in item_warnings)
+    payload = {
+        "format": SHARE_FORMAT,
+        "version": SHARE_MULTI_VERSION,
+        "events": entries,
+    }
+    return payload, warnings
+
+
+def payload_entries(payload: dict) -> list[dict]:
+    """payload에서 일정 항목 목록을 꺼낸다(버전 1·2 공통).
+
+    각 항목은 {"event":..., "alarms":[...], "attachments":[...]}.
+    """
+    entries = payload.get("events")
+    if isinstance(entries, list) and entries:
+        return entries
+    if isinstance(payload.get("event"), dict):
+        return [{
+            "event": payload.get("event") or {},
+            "alarms": payload.get("alarms") or [],
+            "attachments": payload.get("attachments") or [],
+        }]
+    return []
+
+
 def payload_to_json(payload: dict) -> str:
     """가져오기용 파일(.cmemo) 내용을 만든다."""
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -460,15 +518,28 @@ def _validate_payload(payload) -> dict:
         version = int(payload.get("version") or 0)
     except (TypeError, ValueError):
         version = 0
-    if version < 1 or version > SHARE_VERSION:
+    if version < 1 or version > SHARE_MULTI_VERSION:
         raise ValueError(
             f"지원하지 않는 공유 파일 버전입니다: {payload.get('version')}")
-    event = payload.get("event")
-    if not isinstance(event, dict) or _parse_date(event.get("date")) is None:
-        raise ValueError("공유 파일에 일정 날짜가 없습니다.")
-    if not isinstance(payload.get("attachments") or [], list) \
-            or not isinstance(payload.get("alarms") or [], list):
-        raise ValueError("공유 파일 형식이 올바르지 않습니다.")
+    entries = payload_entries(payload)
+    if not entries:
+        raise ValueError("공유 파일에 일정이 없습니다.")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("공유 파일 형식이 올바르지 않습니다.")
+        event = entry.get("event")
+        if not isinstance(event, dict) \
+                or _parse_date(event.get("date")) is None:
+            raise ValueError("공유 파일에 일정 날짜가 없습니다.")
+        if not isinstance(entry.get("attachments") or [], list) \
+                or not isinstance(entry.get("alarms") or [], list):
+            raise ValueError("공유 파일 형식이 올바르지 않습니다.")
+    # 호출 쪽이 버전과 무관하게 쓸 수 있게 정규화한다.
+    payload["events"] = entries
+    first = entries[0]
+    payload.setdefault("event", first.get("event") or {})
+    payload.setdefault("alarms", first.get("alarms") or [])
+    payload.setdefault("attachments", first.get("attachments") or [])
     return payload
 
 
@@ -508,22 +579,11 @@ def parse_share_payload(data) -> dict:
         "공유 HTML 또는 가져오기 파일(.cmemo)을 선택하세요.")
 
 
-def build_share_html(event: dict, attachments: list[dict],
-                     alarms: list | None = None,
-                     ) -> tuple[str, list[str]]:
-    """자체 완결 HTML 한 파일과 경고 목록을 반환한다.
-
-    첨부 이미지는 미리보기와 다운로드 버튼을 따로 보여주고, 일반 파일은
-    원래 파일명·확장자 그대로 개별 다운로드할 수 있게 한다.
-    일정 데이터(JSON, 첨부 base64 포함)도 파일 안에 심어 두어,
-    받는 사람이 CalendarMemo 앱에 그대로 추가할 수 있다.
-    """
-    fields = _event_fields(event)
-    payload, warnings = build_share_payload(event, attachments, alarms)
-
-    attachment_html: list[str] = []
+def _attachment_html(entry: dict) -> tuple[str, bool]:
+    """첨부 목록 HTML과 큰 파일 존재 여부를 반환한다."""
+    parts: list[str] = []
     has_large = False
-    for item in payload["attachments"]:
+    for item in entry.get("attachments") or []:
         filename = item["filename"]
         data_uri = f"data:{item['mime']};base64,{item['data_base64']}"
         safe_name = html.escape(filename)
@@ -532,7 +592,7 @@ def build_share_html(event: dict, attachments: list[dict],
         if item["size"] > LARGE_ATTACHMENT_BYTES:
             has_large = True
         if item["is_image"]:
-            attachment_html.append(
+            parts.append(
                 f'<figure><img src="{data_uri}" '
                 f'alt="{download_attr}">'
                 f"<figcaption>{safe_name} ({size_label})</figcaption>"
@@ -540,15 +600,31 @@ def build_share_html(event: dict, attachments: list[dict],
                 f'download="{download_attr}">⬇ {safe_name} 다운로드</a>'
                 f"</figure>")
         else:
-            attachment_html.append(
+            parts.append(
                 f'<div class="file-row">'
                 f'<span class="name">📎 {safe_name} '
                 f'<span class="size">({size_label})</span></span>'
                 f'<a class="download" href="{data_uri}" '
                 f'download="{download_attr}">⬇ 다운로드</a></div>')
+    if not parts:
+        return "", False
+    note = ""
+    if has_large:
+        note = ('<p class="attach-note">큰 첨부파일이 있습니다. '
+                '브라우저에서 다운로드가 느리거나 실패할 수 있으니, '
+                '안 되면 파일을 컴퓨터로 옮겨 열어 보세요.</p>')
+    return ('<section class="attachments"><h2>첨부파일</h2>'
+            "<p>파일마다 다운로드 버튼을 누르면 원래 파일명 그대로 "
+            "저장됩니다.</p>"
+            + "".join(parts) + note + "</section>"), has_large
 
+
+def _event_card_html(entry: dict, index: int, multi: bool) -> str:
+    """일정 하나의 카드 HTML. multi면 '이 일정만 반영' 버튼 포함."""
+    fields = _event_fields(entry.get("event") or {})
     title = fields["title"] or "(제목 없음)"
-    accent = fields["color"] if _COLOR_RE.match(fields["color"]) else "#4f46e5"
+    accent = fields["color"] if _COLOR_RE.match(fields["color"]) \
+        else "#4f46e5"
 
     rows: list[str] = []
     if fields["date"] is not None:
@@ -563,15 +639,15 @@ def build_share_html(event: dict, attachments: list[dict],
         rows.append(
             f"<dt>장소</dt><dd>{_linkify_html(fields['location'].strip())}</dd>")
     alarm_labels = []
-    for alarm in payload["alarms"]:
-        if not alarm["enabled"]:
+    for alarm in entry.get("alarms") or []:
+        if not alarm.get("enabled"):
             continue
-        if alarm["offset_minutes"] is not None:
+        if alarm.get("offset_minutes") is not None:
             offset = alarm["offset_minutes"]
             alarm_labels.append(
                 "시작 정시" if offset == 0 else f"시작 {offset}분 전")
         else:
-            alarm_labels.append(alarm["alarm_time"])
+            alarm_labels.append(str(alarm.get("alarm_time") or ""))
     if alarm_labels:
         rows.append(
             f"<dt>알람</dt><dd>{html.escape(', '.join(alarm_labels))}</dd>")
@@ -587,47 +663,17 @@ def build_share_html(event: dict, attachments: list[dict],
                      f"<div>{_linkify_html(fields['memo'].strip())}</div>"
                      f"</section>")
 
-    attachments_html = ""
-    if attachment_html:
-        note = ""
-        if has_large:
-            note = ('<p class="attach-note">큰 첨부파일이 있습니다. '
-                    '브라우저에서 다운로드가 느리거나 실패할 수 있으니, '
-                    '안 되면 파일을 컴퓨터로 옮겨 열어 보세요.</p>')
-        attachments_html = (
-            '<section class="attachments"><h2>첨부파일</h2>'
-            "<p>파일마다 다운로드 버튼을 누르면 원래 파일명 그대로 "
-            "저장됩니다.</p>"
-            + "".join(attachment_html) + note + "</section>")
+    attachments_html, _large = _attachment_html(entry)
 
-    warnings_html = ""
-    if warnings:
-        items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
-        warnings_html = (f'<section class="warnings">'
-                         f"일부 첨부파일을 포함하지 못했습니다."
-                         f"<ul>{items}</ul></section>")
+    apply_html = ""
+    if multi:
+        apply_html = (
+            '<div class="event-apply app-import-action">'
+            f'<button class="secondary cmemo-one" type="button" '
+            f'data-index="{index}">📅 이 일정만 캘린더에 반영</button>'
+            "</div>")
 
-    # 앱 가져오기용 데이터. </script> 등으로 깨지지 않게 <, >, &를
-    # JSON 유니코드 이스케이프로 바꿔 심는다.
-    payload_json = (json.dumps(payload, ensure_ascii=False)
-                    .replace("<", "\\u003c")
-                    .replace(">", "\\u003e")
-                    .replace("&", "\\u0026"))
-    import_name = "".join(
-        c for c in title if c not in '\\/:*?"<>|').strip() or "일정"
-
-    document = f"""<!DOCTYPE html>
-<html lang="ko">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(title)}</title>
-<style>
-{_HTML_CSS}
-</style>
-</head>
-<body>
-<main class="card">
+    return f"""<main class="card">
 <div class="accent" style="background:{accent}"></div>
 <div class="body">
 {chip}
@@ -637,41 +683,197 @@ def build_share_html(event: dict, attachments: list[dict],
 </dl>
 {memo_html}
 {attachments_html}
-<section class="app-import">
-<h2>📅 CalendarMemo 앱에 추가하기</h2>
-<p>CalendarMemo를 쓰는 분은 아래 버튼으로 가져오기 파일을 받은 뒤,
-앱에서 <b>옵션 → 공유 파일 가져오기</b>로 열거나 이 HTML 파일을
-앱 창에 <b>드래그&드롭</b>하면 일정·메모·첨부·알람·반복까지
-그대로 추가됩니다.</p>
-<button class="download" id="cmemo-download" type="button">
-⬇ 앱 가져오기 파일 받기</button>
-</section>
-{warnings_html}
+{apply_html}
 </div>
-</main>
+</main>"""
+
+
+def _share_document(payload: dict, warnings: list[str],
+                    doc_title: str, import_name: str) -> str:
+    """공유 HTML 문서 전체를 만든다(단일·여러 일정 공용).
+
+    받는 사람은 보기만 할 수도 있고, '캘린더에 반영'으로
+    CalendarMemo 앱에 추가하거나 ICS로 휴대폰 캘린더에 넣을 수 있다.
+    """
+    entries = payload_entries(payload)
+    multi = len(entries) > 1
+
+    cards = "\n".join(
+        _event_card_html(entry, i, multi)
+        for i, entry in enumerate(entries))
+
+    summary_html = ""
+    if multi:
+        items = []
+        for entry in entries:
+            fields = _event_fields(entry.get("event") or {})
+            when = (_fmt_date_ko(fields["date"])
+                    if fields["date"] is not None else "")
+            items.append(
+                f"<li>{html.escape(fields['title'] or '(제목 없음)')} "
+                f"— {html.escape(when)} "
+                f"{html.escape(_time_label(fields))}</li>")
+        summary_html = (
+            f'<main class="card"><div class="body">'
+            f"<h1>{html.escape(doc_title)}</h1>"
+            f"<p>일정 목록 ({len(entries)}개) — 아래에서 전체 반영, "
+            f"개별 반영, 보기만 하기를 고를 수 있어요.</p>"
+            f'<ul class="summary-list">{"".join(items)}</ul>'
+            f"</div></main>\n")
+
+    warnings_html = ""
+    if warnings:
+        items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
+        warnings_html = (f'<main class="card"><div class="body">'
+                         f'<section class="warnings">'
+                         f"일부 첨부파일을 포함하지 못했습니다."
+                         f"<ul>{items}</ul></section>"
+                         f"</div></main>")
+
+    # 앱 가져오기용 데이터. </script> 등으로 깨지지 않게 <, >, &를
+    # JSON 유니코드 이스케이프로 바꿔 심는다.
+    payload_json = (json.dumps(payload, ensure_ascii=False)
+                    .replace("<", "\\u003c")
+                    .replace(">", "\\u003e")
+                    .replace("&", "\\u0026"))
+    # 앱이 없는 사람용 ICS(휴대폰 캘린더 추가)
+    ics_text = events_to_ics(
+        [entry.get("event") or {} for entry in entries])
+    # 제목에 <script>가 있어도 페이지가 깨지지 않게 이스케이프
+    ics_json = (json.dumps(ics_text, ensure_ascii=False)
+                .replace("<", "\\u003c").replace(">", "\\u003e")
+                .replace("&", "\\u0026"))
+    safe_import = "".join(
+        c for c in import_name if c not in '\\/:*?"<>|').strip() or "일정"
+    apply_label = "📅 캘린더에 모두 반영" if multi else "📅 캘린더에 반영"
+
+    return f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(doc_title)}</title>
+<style>
+{_HTML_CSS}
+</style>
+</head>
+<body>
+{summary_html}{cards}
+<main class="card"><div class="body">
+<section class="app-import" id="app-import">
+<h2>📅 CalendarMemo 앱에 추가하기</h2>
+<p>이 페이지는 <b>보기만 해도 됩니다.</b> 내 캘린더에 넣고 싶을
+때만 아래 버튼을 누르세요. 반영 파일을 받은 뒤 열면 CalendarMemo가
+가져오기를 시작합니다. 앱이 이미 실행 중이어도 됩니다.
+파일을 앱 창에 <b>드래그&드롭</b>하거나 앱에서
+<b>옵션 → 공유 파일 가져오기</b>로 열어도 됩니다.</p>
+<div class="actions">
+<button class="download" id="cmemo-download" type="button">
+{apply_label}</button>
+<button class="secondary" id="view-only" type="button">
+👀 보기만 하기</button>
+<button class="secondary" id="ics-download" type="button">
+📱 휴대폰 캘린더용 ICS 받기</button>
+</div>
+<p>CalendarMemo 앱이 없어도 위 일정과 첨부파일은 이 페이지에서
+그대로 보고 내려받을 수 있고, ICS 파일로 휴대폰 캘린더에
+추가할 수 있습니다.</p>
+</section>
+<div class="view-only-note" id="view-only-note">
+보기 전용으로 열람 중입니다. 캘린더에는 아무것도 반영되지
+않았습니다. 반영하려면 페이지를 새로고침해
+"캘린더에 반영" 버튼을 누르세요.
+</div>
+</div></main>
+{warnings_html}
 <footer>달력 메모(CalendarMemo)에서 공유한 일정입니다.</footer>
 <script type="application/json" id="calendarmemo-share">
 {payload_json}
 </script>
 <script>
+var ICS_TEXT = {ics_json};
+function downloadBlob(blob, filename) {{
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(function () {{ URL.revokeObjectURL(a.href); }}, 4000);
+}}
+function sharePayload() {{
+  return JSON.parse(
+    document.getElementById("calendarmemo-share").textContent);
+}}
+function downloadCmemo(payload, filename) {{
+  downloadBlob(new Blob([JSON.stringify(payload, null, 2)],
+    {{type: "application/json"}}), filename);
+}}
 document.getElementById("cmemo-download").addEventListener("click",
   function () {{
-    var raw = document.getElementById("calendarmemo-share").textContent;
-    var data = JSON.stringify(JSON.parse(raw), null, 2);
-    var blob = new Blob([data], {{type: "application/json"}});
-    var a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = {json.dumps(import_name + ".cmemo", ensure_ascii=False)};
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(function () {{ URL.revokeObjectURL(a.href); }}, 4000);
+    downloadCmemo(sharePayload(),
+      {json.dumps(safe_import + ".cmemo", ensure_ascii=False)});
+  }});
+document.querySelectorAll(".cmemo-one").forEach(function (btn) {{
+  btn.addEventListener("click", function () {{
+    var entry = sharePayload().events[Number(btn.dataset.index)];
+    var single = {{format: "calendarmemo-share", version: 1,
+      event: entry.event, alarms: entry.alarms,
+      attachments: entry.attachments}};
+    var name = (entry.event.title || "일정")
+      .replace(/[\\\\/:*?"<>|]/g, "").trim() || "일정";
+    downloadCmemo(single, name + ".cmemo");
+  }});
+}});
+document.getElementById("ics-download").addEventListener("click",
+  function () {{
+    downloadBlob(new Blob([ICS_TEXT],
+      {{type: "text/calendar;charset=utf-8"}}),
+      {json.dumps(safe_import + ".ics", ensure_ascii=False)});
+  }});
+document.getElementById("view-only").addEventListener("click",
+  function () {{
+    document.getElementById("app-import").style.display = "none";
+    document.querySelectorAll(".app-import-action").forEach(
+      function (el) {{ el.style.display = "none"; }});
+    document.getElementById("view-only-note").style.display = "block";
   }});
 </script>
 </body>
 </html>
 """
-    return document, warnings
+
+
+def build_share_html(event: dict, attachments: list[dict],
+                     alarms: list | None = None,
+                     ) -> tuple[str, list[str]]:
+    """자체 완결 HTML 한 파일과 경고 목록을 반환한다.
+
+    첨부 이미지는 미리보기와 다운로드 버튼을 따로 보여주고, 일반 파일은
+    원래 파일명·확장자 그대로 개별 다운로드할 수 있게 한다.
+    일정 데이터(JSON, 첨부 base64 포함)도 파일 안에 심어 두어,
+    받는 사람이 보기만 하거나 CalendarMemo 앱에 그대로 추가하거나
+    ICS로 휴대폰 캘린더에 넣을 수 있다.
+    """
+    fields = _event_fields(event)
+    payload, warnings = build_share_payload(event, attachments, alarms)
+    title = fields["title"] or "(제목 없음)"
+    return _share_document(payload, warnings, title, title), warnings
+
+
+def build_multi_share_html(items: list[dict],
+                           title: str | None = None,
+                           ) -> tuple[str, list[str]]:
+    """여러 일정을 한 파일로 공유하는 HTML과 경고 목록을 반환한다.
+
+    items: [{"event": dict, "attachments": [...], "alarms": [...]}, ...]
+    공유 페이지에 일정 목록이 보이고, 전체 반영/개별 반영/보기만
+    하기/ICS 다운로드를 고를 수 있다.
+    """
+    payload, warnings = build_multi_share_payload(items)
+    count = len(payload["events"])
+    doc_title = title or f"일정 {count}개 공유"
+    return _share_document(payload, warnings, doc_title, doc_title), warnings
 
 
 
