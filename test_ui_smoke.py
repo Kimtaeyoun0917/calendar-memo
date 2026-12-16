@@ -20,7 +20,7 @@ _SMOKE_TMP = Path(tempfile.mkdtemp(prefix="calendar-memo-smoke-"))
 os.environ["XDG_CONFIG_HOME"] = str(_SMOKE_TMP / "config")
 
 try:
-    from PyQt6.QtCore import QMimeData, QSettings, Qt, QUrl
+    from PyQt6.QtCore import QMimeData, QRect, QSettings, QSize, Qt, QUrl
     from PyQt6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
     from PyQt6.QtWidgets import (
         QApplication,
@@ -532,13 +532,17 @@ def main():
     popup = AlarmPopup(alarm, today, event)
     got = []
     popup.confirmed.connect(lambda aid, occ: got.append(("확인", aid)))
-    popup.snoozed.connect(lambda aid, occ: got.append(("스누즈", aid)))
+    popup.snoozed.connect(
+        lambda aid, occ, minutes: got.append(("스누즈", aid, minutes)))
     popup.show()
     app.processEvents()
     check("알람 팝업 표시", popup.isVisible())
-    find_button(popup, "10분 뒤 다시 알림").click()
+    check("미루기 선택지 5/10/30분",
+          set(popup.snooze_buttons) == {5, 10, 30})
+    popup.snooze_buttons[5].click()
     app.processEvents()
-    check("스누즈 신호", got == [("스누즈", 999)])
+    check("5분 미루기 신호·팝업 닫힘",
+          got == [("스누즈", 999, 5)] and not popup.isVisible())
 
     popup2 = AlarmPopup(alarm, today, event)
     popup2.confirmed.connect(lambda aid, occ: got.append(("확인", aid)))
@@ -1318,6 +1322,293 @@ def main():
           and "찾았습니다" in _help_seen.get("status", ""))
     check("도움말 검색 결과 없음 안내",
           "검색 결과 없음" in _help_seen.get("none", ""))
+
+    print("[창 위치·미니 달력 마우스 위치·스냅]")
+    from window_placement import (
+        is_rect_visible,
+        position_at_cursor,
+        snap_rect,
+    )
+    _screens = [QRect(0, 0, 1920, 1040), QRect(1920, 0, 1920, 1040)]
+    check("마우스 위치 배치 (화면 안)",
+          position_at_cursor(QPoint(500, 400), QSize(320, 460),
+                             _screens) == QPoint(488, 388))
+    _edge = position_at_cursor(QPoint(1915, 1035), QSize(320, 460),
+                               _screens)
+    check("마우스 위치 배치 (오른쪽 아래 모서리 보정)",
+          _edge.x() + 320 <= 1920 and _edge.y() + 460 <= 1040)
+    _second = position_at_cursor(QPoint(2500, 300), QSize(320, 460),
+                                 _screens)
+    check("마우스 위치 배치 (두 번째 모니터)",
+          _second.x() >= 1920)
+    check("스냅: 왼쪽 벽 가까이",
+          snap_rect(QRect(10, 100, 800, 600), _screens).x() == 0)
+    check("스냅: 오른쪽 벽 가까이",
+          snap_rect(QRect(1110, 100, 800, 600), _screens).right()
+          == 1919)
+    check("스냅: 위쪽 벽 가까이",
+          snap_rect(QRect(100, 8, 800, 600), _screens).y() == 0)
+    check("스냅: 멀면 그대로",
+          snap_rect(QRect(200, 200, 800, 600), _screens)
+          == QRect(200, 200, 800, 600))
+    check("화면 밖 위치 판정",
+          not is_rect_visible(QRect(5000, 5000, 800, 600), _screens)
+          and is_rect_visible(QRect(100, 100, 800, 600), _screens))
+
+    # 미니 달력을 좌표 주입으로 마우스 위치에 띄운다
+    if win.mini.isVisible():
+        win._toggle_mini()
+        app.processEvents()
+    win.settings.setValue("mini_position_mode", "cursor")
+    win.mini.show_at_cursor(QPoint(300, 250))
+    app.processEvents()
+    _screen = app.primaryScreen().availableGeometry()
+    check("미니 달력 마우스 위치 표시·화면 안",
+          win.mini.isVisible()
+          and _screen.contains(win.mini.frameGeometry().topLeft())
+          and _screen.contains(win.mini.frameGeometry().bottomRight()))
+    win._toggle_mini()
+    app.processEvents()
+    check("미니 달력 토글로 닫힘", not win.mini.isVisible())
+    # 마지막 위치 모드: 둔 자리 그대로 다시 뜬다
+    win.settings.setValue("mini_position_mode", "last")
+    win.mini.move(120, 90)
+    win._toggle_mini()
+    app.processEvents()
+    check("미니 달력 마지막 위치 표시",
+          win.mini.isVisible() and win.mini.pos() == QPoint(120, 90))
+    win._toggle_mini()
+    app.processEvents()
+    win.settings.setValue("mini_position_mode", "cursor")
+
+    # 메인 창 위치 저장·복원 + 스냅 적용
+    # (헤드리스 화면이 800x800이라 창을 화면보다 작게 줄여 검증)
+    win.resize(700, 600)
+    win.move(60, 50)
+    app.processEvents()
+    win._save_main_geometry()
+    _saved_pos = win.pos()
+    win.move(90, 80)
+    app.processEvents()
+    win.restoreGeometry(win.settings.value("main_geometry"))
+    app.processEvents()
+    check("메인 창 위치 저장·복원", win.pos() == _saved_pos)
+    win.settings.setValue("opt_window_snap", True)
+    win.move(6, 200)
+    app.processEvents()
+    check("메인 창 왼쪽 벽 스냅",
+          win.frameGeometry().left()
+          == app.primaryScreen().availableGeometry().left())
+    win.settings.setValue("opt_window_snap", False)
+    win.move(6, 200)
+    app.processEvents()
+    check("스냅 끄면 붙지 않음", win.pos().x() == 6)
+    win.settings.setValue("opt_window_snap", True)
+    win.resize(980, 900)
+    win.move(150, 120)
+    app.processEvents()
+
+    print("[알람 표시 방식·미루기]")
+    from alarm import AlarmScheduler, AlarmToast
+    from datetime import datetime as _dt
+    _toast_event_id = store.add_event(Event(
+        id=None, title="토스트 알람 일정", date=today,
+        start_time=time(23, 59)))
+    _toast_alarms = [Alarm(
+        id=None, event_id=_toast_event_id, alarm_time=time(23, 59),
+        repeat_type="once", start_date=today, offset_minutes=0)]
+    store.set_alarms(_toast_event_id, _toast_alarms)
+    _toast_alarm = store.get_alarms(_toast_event_id)[0]
+    _toast_event = store.get_event(_toast_event_id)
+    toast = AlarmToast(_toast_alarm, today, _toast_event, seconds=30)
+    _toast_got = []
+    toast.snoozed.connect(
+        lambda aid, occ, m: _toast_got.append(("스누즈", m)))
+    toast.show_at(QPoint(1000, 800))
+    app.processEvents()
+    check("알림창 표시·지속 시간 설정",
+          toast.isVisible() and toast.seconds == 30
+          and toast._timeout.interval() == 30_000)
+    toast.snooze_buttons[10].click()
+    app.processEvents()
+    check("알림창 10분 미루기·닫힘",
+          _toast_got == [("스누즈", 10)] and not toast.isVisible())
+
+    # 스케줄러가 토스트 모드로 발화하고 미루기가 DB에 예약되는지
+    win.settings.setValue("alarm_display_mode", "toast")
+    win.settings.setValue("alarm_toast_seconds", 25)
+    _sched = AlarmScheduler(
+        store, parent=win,
+        display_mode_provider=lambda: win.settings.value(
+            "alarm_display_mode", "popup", type=str),
+        toast_seconds_provider=lambda: win.settings.value(
+            "alarm_toast_seconds", 10, type=int))
+    _sched._fire(_toast_alarm, today)
+    app.processEvents()
+    check("스케줄러 토스트 모드 발화",
+          len(_sched.open_toasts) == 1 and not _sched.open_popups)
+    _live_toast = next(iter(_sched.open_toasts.values()))
+    check("토스트 지속 시간 옵션 반영", _live_toast.seconds == 25)
+    _live_toast.snooze_buttons[30].click()
+    app.processEvents()
+    _fires = store.list_fires(_toast_alarm.id)
+    check("30분 미루기 예약·토스트 닫힘",
+          bool(_fires) and _fires[0].snooze_until is not None
+          and (_fires[0].snooze_until - _dt.now()).total_seconds()
+          > 29 * 60
+          and not _sched.open_toasts)
+    # 팝업 모드로 되돌리면 팝업으로 발화한다
+    win.settings.setValue("alarm_display_mode", "popup")
+    _sched._fire(_toast_alarm, today)
+    app.processEvents()
+    check("스케줄러 팝업 모드 발화",
+          len(_sched.open_popups) == 1 and not _sched.open_toasts)
+    _live_popup = next(iter(_sched.open_popups.values()))
+    _live_popup.confirm_btn.click()
+    app.processEvents()
+    check("팝업 확인 후 닫힘", not _sched.open_popups)
+    store.delete_event(_toast_event_id)
+
+    # 설정 창에 새 옵션이 있고 저장되는지
+    _settings_dlg = SettingsDialog(win.settings, parent=win)
+    _settings_dlg.show()
+    app.processEvents()
+    for _combo, _key in (
+            (_settings_dlg.mini_position_combo, "last"),
+            (_settings_dlg.alarm_display_combo, "toast")):
+        for _i in range(_combo.count()):
+            if _combo.itemData(_i) == _key:
+                _combo.setCurrentIndex(_i)
+    _settings_dlg.alarm_toast_spin.setValue(15)
+    _settings_dlg.snap_check.setChecked(False)
+    _settings_dlg._on_save()
+    check("설정 새 옵션 저장",
+          win.settings.value("mini_position_mode", "", type=str)
+          == "last"
+          and win.settings.value("alarm_display_mode", "", type=str)
+          == "toast"
+          and win.settings.value("alarm_toast_seconds", 0, type=int)
+          == 15
+          and not win.settings.value("opt_window_snap", True, type=bool))
+    win.settings.setValue("mini_position_mode", "cursor")
+    win.settings.setValue("alarm_display_mode", "popup")
+    win.settings.setValue("alarm_toast_seconds", 10)
+    win.settings.setValue("opt_window_snap", True)
+
+    print("[여러 일정 공유·반영]")
+    from extra_dialogs import ImportShareDialog, MultiShareDialog
+    _multi_ids = []
+    for _title, _day_offset in (("공유 일정 A", 1), ("공유 일정 B", 2)):
+        _multi_ids.append(store.add_event(Event(
+            id=None, title=_title,
+            date=today + timedelta(days=_day_offset),
+            start_time=time(10, 0), end_time=time(11, 0))))
+    win.refresh()
+
+    # 날짜 범위 선택 창: 범위 안 일정이 체크 목록으로 뜬다
+    _multi_dlg = MultiShareDialog(store, today, parent=win)
+    _multi_dlg.show()
+    app.processEvents()
+    _listed = {_multi_dlg.event_list.item(i).data(
+        Qt.ItemDataRole.UserRole)
+        for i in range(_multi_dlg.event_list.count())}
+    check("여러 일정 공유 범위 목록",
+          set(_multi_ids) <= _listed
+          and set(_multi_ids) <= set(_multi_dlg.selected_event_ids()))
+    _multi_dlg.close()
+
+    # 메뉴 경로로 여러 일정 공유 파일 생성
+    _orig_multi_exec = MultiShareDialog.exec
+
+    def _multi_exec(self):
+        self.show()
+        app.processEvents()
+        return MultiShareDialog.DialogCode.Accepted
+
+    MultiShareDialog.exec = _multi_exec
+    _multi_path = tmp / "여러일정공유.html"
+    QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (str(_multi_path), ""))
+    try:
+        win._share_multiple_events()
+        app.processEvents()
+    finally:
+        MultiShareDialog.exec = _orig_multi_exec
+    _multi_doc = _multi_path.read_text(encoding="utf-8")
+    check("여러 일정 공유 HTML 생성",
+          _multi_path.exists()
+          and "공유 일정 A" in _multi_doc and "공유 일정 B" in _multi_doc)
+    check("공유 페이지 전체/개별 반영·보기 전용·ICS",
+          "캘린더에 모두 반영" in _multi_doc
+          and "이 일정만 캘린더에 반영" in _multi_doc
+          and "보기만 하기" in _multi_doc
+          and "휴대폰 캘린더용 ICS 받기" in _multi_doc
+          and "BEGIN:VCALENDAR" in _multi_doc)
+
+    # 가져오기: 선택 창에서 하나만 체크해 반영
+    _orig_import_exec = ImportShareDialog.exec
+
+    def _import_exec_one(self):
+        self.show()
+        app.processEvents()
+        for i in range(self.event_list.count()):
+            item = self.event_list.item(i)
+            if "공유 일정 B" not in item.text():
+                item.setCheckState(Qt.CheckState.Unchecked)
+        return ImportShareDialog.DialogCode.Accepted
+
+    ImportShareDialog.exec = _import_exec_one
+    try:
+        _before_multi = len(store.list_all_events())
+        _multi_ok = win._import_share_file(str(_multi_path))
+        app.processEvents()
+    finally:
+        ImportShareDialog.exec = _orig_import_exec
+    _titles = [ev.title for ev in store.list_all_events()]
+    check("여러 일정 중 선택한 것만 반영",
+          _multi_ok is True
+          and len(store.list_all_events()) == _before_multi + 1
+          and _titles.count("공유 일정 B") == 2
+          and _titles.count("공유 일정 A") == 1)
+
+    # 가져오기 취소(보기만)면 아무것도 반영되지 않는다
+    ImportShareDialog.exec = (
+        lambda self: ImportShareDialog.DialogCode.Rejected)
+    try:
+        _before_cancel = len(store.list_all_events())
+        _cancel_ok = win._import_share_file(str(_multi_path))
+        app.processEvents()
+    finally:
+        ImportShareDialog.exec = _orig_import_exec
+    check("반영 취소 시 추가 없음",
+          _cancel_ok is False
+          and len(store.list_all_events()) == _before_cancel)
+
+    # 전체 반영: 체크된 전부가 한 번에 들어간다
+    def _import_exec_all(self):
+        self.show()
+        app.processEvents()
+        return ImportShareDialog.DialogCode.Accepted
+
+    ImportShareDialog.exec = _import_exec_all
+    try:
+        _before_all = len(store.list_all_events())
+        _all_ok = win._import_share_file(str(_multi_path))
+        app.processEvents()
+    finally:
+        ImportShareDialog.exec = _orig_import_exec
+    check("여러 일정 전체 반영",
+          _all_ok is True
+          and len(store.list_all_events()) >= _before_all + 2)
+
+    # 실행 인자에서 공유 파일 경로 찾기 (.cmemo 더블클릭 경로)
+    from main import _share_path_from_args
+    _cmemo_path = tmp / "반영.cmemo"
+    _cmemo_path.write_text("{}", encoding="utf-8")
+    check("실행 인자 공유 파일 인식",
+          _share_path_from_args(["--minimized", str(_cmemo_path)])
+          == str(_cmemo_path.resolve())
+          and _share_path_from_args(["--minimized"]) is None)
 
     print("[종료 경로]")
     win.mini.allow_close = True

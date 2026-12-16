@@ -184,7 +184,11 @@ def test_store():
         check("스누즈 만료 후 재감지", len(due2) == 1)
 
         store.acknowledge(due[0][0].id, day)
-        check("확인 후 재감지 없음", store.due_alarms(later) == [])
+        # 매일 알람이라 검사 시점이 다음 날이면 그날 발생분이 잡힐 수
+        # 있다. 확인한 발생일(day)이 다시 잡히지 않는지만 본다.
+        check("확인 후 재감지 없음",
+              all(occ != day
+                  for _alarm, occ in store.due_alarms(later)))
 
         # 삭제는 휴지통 이동 (첨부·알람 유지, 목록에서만 사라짐)
         stored = store.attachment_path(att)

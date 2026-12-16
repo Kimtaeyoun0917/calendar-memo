@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 from db import Store
 from holidays import holiday_name
 from theme import DARK, LIGHT, event_colors
+from window_placement import available_screen_rects, position_at_cursor
 
 
 class MiniCalendar(QWidget):
@@ -109,6 +110,32 @@ class MiniCalendar(QWidget):
         self._show_day(date.today())
 
     # -- 공개 API -----------------------------------------------------------
+
+    def show_at_cursor(self, cursor_pos=None) -> None:
+        """마우스 커서 위치에 미니 달력을 띄운다.
+
+        화면 밖으로 나가지 않게 커서가 있는 모니터 안으로 보정한다.
+        cursor_pos를 주면 그 좌표를 쓴다(테스트·좌표 주입용).
+        """
+        from PyQt6.QtGui import QCursor
+        cursor = cursor_pos if cursor_pos is not None else QCursor.pos()
+        # 한 번도 안 뜬 창은 크기가 확정되지 않았을 수 있어 보정한다.
+        size = self.size()
+        if size.width() < 200 or size.height() < 200:
+            size = self.sizeHint()
+        frame_extra_w = max(0, self.frameGeometry().width()
+                            - self.geometry().width())
+        frame_extra_h = max(0, self.frameGeometry().height()
+                            - self.geometry().height())
+        from PyQt6.QtCore import QSize
+        total = QSize(size.width() + frame_extra_w,
+                      size.height() + frame_extra_h)
+        pos = position_at_cursor(cursor, total,
+                                 available_screen_rects())
+        self.move(pos)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def selected_date(self) -> date:
         return self._to_date(self.calendar.selectedDate())
@@ -246,3 +273,8 @@ class MiniCalendar(QWidget):
         super().showEvent(event)
         self.refresh()
         self.visibility_changed.emit(True)
+
+    def hideEvent(self, event):  # noqa: N802
+        # 숨길 때 위치를 저장해 '마지막 위치' 모드와 재실행에서 복원한다.
+        self.settings.setValue("mini_geometry", self.saveGeometry())
+        super().hideEvent(event)
