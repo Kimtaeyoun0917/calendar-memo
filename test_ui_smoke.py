@@ -65,7 +65,7 @@ def main():
     from db import Alarm, Event, Store
     from event_dialog import EventDialog
     from extra_dialogs import SearchDialog, SettingsDialog, TrashDialog
-    from main import MainWindow
+    from main import GripSplitterHandle, MainWindow
     from time_picker import TimePicker
 
     # 모달 박스는 자동 응답 (질문=예, 안내/경고=확인)
@@ -478,13 +478,13 @@ def main():
     win._on_splitter_moved(0, 1)
     check("스플리터 비율 저장",
           bool(win.settings.value("splitter_sizes", None)))
-    find_button(win, "일정 접기").click()
+    find_button(win, "▼ 일정 접기").click()
     app.processEvents()
     check("일정 영역 접힘", win.splitter.sizes()[1] == 0
           and win.settings.value(
               "day_panel_collapsed", False, type=bool))
     check("접힌 뒤 펼치기 버튼 표시",
-          win.panel_toggle_btn.text() == "일정 펼치기")
+          win.panel_toggle_btn.text() == "▲ 일정 펼치기")
     win.panel_toggle_btn.click()
     app.processEvents()
     check("일정 영역 다시 펼침", win.splitter.sizes()[1] > 0
@@ -520,6 +520,97 @@ def main():
     app.processEvents()
     check("라이트 테마 복귀", not win.theme.dark
           and not win.calendar.dark)
+
+
+    print("[달력 가시성·구분선·접기 버튼]")
+    from theme import LIGHT as LIGHT_THEME
+    win.resize(980, 900)
+    win.calendar.select(today)
+    win.refresh()
+    app.processEvents()
+    cells = win.calendar.cells
+    other_day = min(d for d, c in cells.items() if not c.in_month)
+    store.add_event(Event(
+        id=None, title="전월 일정", date=other_day,
+        start_time=time(9, 0), end_time=time(10, 0),
+        color="#dbeafe"))
+    store.add_event(Event(
+        id=None, title="이번달 일정", date=today,
+        start_time=time(20, 0), end_time=time(21, 0),
+        color="#dbeafe"))
+    win.refresh()
+    app.processEvents()
+    other_cell = win.calendar.cells[other_day]
+    today_cell = win.calendar.cells[today]
+    check("전월·익월 칸 음영 배경",
+          LIGHT_THEME.other_month_bg in other_cell.styleSheet())
+    check("이번 달 칸은 음영 없음",
+          LIGHT_THEME.other_month_bg not in today_cell.styleSheet())
+    check("이번 달 날짜 굵게, 전월 날짜 가늘게",
+          today_cell.number.font().bold()
+          and not other_cell.number.font().bold())
+    other_label = next(
+        lab for lab in other_cell.event_labels if lab.isVisible())
+    today_label = next(
+        lab for lab in today_cell.event_labels if lab.isVisible())
+    check("일정 라벨 진한 배경+굵은 글자",
+          "#dbeafe" not in today_label.styleSheet()
+          and "font-weight:bold" in today_label.styleSheet())
+    check("전월 일정 라벨은 흐리게",
+          other_label.styleSheet() != today_label.styleSheet())
+    check("일정 개수 배지 진한 배경",
+          LIGHT_THEME.count_bg in today_cell.count_label.styleSheet()
+          and today_cell.count_label.isVisible())
+    app.processEvents()  # 레이아웃 확정 후 geometry 확인
+    app.processEvents()
+    visible_labels = [lab for lab in today_cell.event_labels
+                      if lab.isVisible()]
+    overlaps = any(
+        a.geometry().intersects(b.geometry())
+        for i, a in enumerate(visible_labels)
+        for b in visible_labels[i + 1:])
+    check("일정 라벨 겹침 없음", not overlaps and visible_labels)
+
+    handle = win.splitter.handle(1)
+    check("구분선 그립 손잡이", isinstance(handle, GripSplitterHandle))
+    check("구분선 손잡이 두께·커서·안내",
+          win.splitter.handleWidth() >= 12
+          and handle.cursor().shape() == Qt.CursorShape.SplitVCursor
+          and "드래그" in handle.toolTip())
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtTest import QTest
+    sizes_before_drag = win.splitter.sizes()
+    center = handle.rect().center()
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, center)
+    QTest.mouseMove(handle, center + QPoint(0, 70))
+    QTest.mouseRelease(handle, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier,
+                       center + QPoint(0, 70))
+    app.processEvents()
+    check("구분선 드래그로 높이 조절됨",
+          win.splitter.sizes() != sizes_before_drag)
+    win.splitter.setSizes(sizes_before_drag)
+    app.processEvents()
+
+    check("접기 버튼 눈에 띄는 강조 스타일",
+          LIGHT_THEME.accent in win.collapse_btn.styleSheet()
+          and win.collapse_btn.text() == "▼ 일정 접기"
+          and win.panel_toggle_btn.text() == "▼ 일정 접기")
+    sizes_before_collapse = win.splitter.sizes()
+    win.collapse_btn.click()
+    app.processEvents()
+    check("헤더 접기 버튼으로 일정 영역 닫힘",
+          win.splitter.sizes()[1] == 0
+          and win.panel_toggle_btn.text() == "▲ 일정 펼치기"
+          and win.panel_toggle_btn.isVisible())
+    win.panel_toggle_btn.click()
+    app.processEvents()
+    check("펼치기 버튼으로 이전 높이 복원",
+          win.splitter.sizes()[1] > 0
+          and abs(win.splitter.sizes()[1]
+                  - sizes_before_collapse[1]) <= 2
+          and win.panel_toggle_btn.text() == "▼ 일정 접기")
 
     print("[일정 카드 다단 레이아웃]")
     for i in range(6):

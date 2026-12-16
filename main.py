@@ -13,8 +13,15 @@ import threading
 from datetime import date, time
 from pathlib import Path
 
-from PyQt6.QtCore import QSettings, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
+from PyQt6.QtCore import QRectF, QSettings, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -30,6 +37,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QSplitterHandle,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -57,7 +65,8 @@ from mini_calendar import MiniCalendar
 from share import build_share_html, build_share_text, events_to_ics, \
     parse_ics
 from smart import parse_natural
-from theme import apply_theme, event_colors, scaled
+from theme import apply_theme, current as current_theme, event_colors, \
+    scaled
 from weather import geocode, get_weather, weather_label
 
 WEEKDAY_NAMES = ["월", "화", "수", "목", "금", "토", "일"]
@@ -94,6 +103,70 @@ def make_app_icon() -> QIcon:
                      str(date.today().day))
     painter.end()
     return QIcon(pixmap)
+
+
+class GripSplitterHandle(QSplitterHandle):
+    """눈에 잘 띄는 높이 조절 손잡이.
+
+    얇은 선만 있으면 사용자가 조절 지점을 찾기 어려워, 가운데에
+    알약 모양 그립(점 3개)을 그리고 마우스를 올리면 강조색으로
+    바뀐다. 드래그하면 달력/일정 영역 높이가 조절된다.
+    """
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self._hover = False
+        self.setCursor(Qt.CursorShape.SplitVCursor)
+        self.setMouseTracking(True)
+
+    def enterEvent(self, event):  # noqa: N802 (Qt 이름)
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):  # noqa: N802
+        theme = current_theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect()
+        # 손잡이 띠 배경 + 위아래 경계선
+        painter.fillRect(rect, QColor(theme.surface_alt))
+        painter.setPen(QColor(theme.border))
+        painter.drawLine(rect.left(), rect.top(),
+                         rect.right(), rect.top())
+        painter.drawLine(rect.left(), rect.bottom(),
+                         rect.right(), rect.bottom())
+        # 가운데 알약 그립
+        grip_w = min(96, max(48, rect.width() // 5))
+        grip_h = max(7, rect.height() - 3)
+        grip = QRectF(rect.center().x() - grip_w / 2,
+                      rect.center().y() - grip_h / 2,
+                      grip_w, grip_h)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(
+            theme.accent if self._hover else theme.muted))
+        painter.drawRoundedRect(grip, grip_h / 2, grip_h / 2)
+        # 그립 위 점 3개
+        painter.setBrush(QColor(theme.bg))
+        dot_r = max(1.2, grip_h * 0.16)
+        for i in (-1, 0, 1):
+            cx = rect.center().x() + i * grip_w * 0.22
+            cy = rect.center().y()
+            painter.drawEllipse(
+                QRectF(cx - dot_r, cy - dot_r, dot_r * 2, dot_r * 2))
+        painter.end()
+
+
+class GripSplitter(QSplitter):
+    """GripSplitterHandle을 쓰는 스플리터."""
+
+    def createHandle(self):  # noqa: N802 (Qt 이름)
+        return GripSplitterHandle(self.orientation(), self)
 
 
 class EventCard(QFrame):
@@ -172,7 +245,7 @@ class MainWindow(QMainWindow):
             if app is not None else None
         self.setWindowTitle("달력 메모")
         self.setWindowIcon(make_app_icon())
-        self.resize(980, 860)
+        self.resize(980, 900)
 
         # 달력을 먼저 만든다. 제목/하단 바가 버튼 연결 시
         # self.calendar를 즉시 참조하므로 순서가 바뀌면 안 된다.
@@ -194,9 +267,10 @@ class MainWindow(QMainWindow):
         root.addLayout(self._build_title_row())
 
         # 달력(위) / 해당 일 일정(아래) 높이 조절 스플리터
-        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        # 가운데 그립을 드래그해 높이를 조절한다.
+        self.splitter = GripSplitter(Qt.Orientation.Vertical)
         self.splitter.setChildrenCollapsible(True)
-        self.splitter.setHandleWidth(6)
+        self.splitter.setHandleWidth(scaled(14, self.font_pt))
         self.splitter.addWidget(self.calendar)
 
         self.day_panel = QWidget()
@@ -208,11 +282,11 @@ class MainWindow(QMainWindow):
         day_header.addStretch(1)
         self.day_subtitle = QLabel("")
         day_header.addWidget(self.day_subtitle)
-        self.collapse_btn = QPushButton("일정 접기 ▾")
+        self.collapse_btn = QPushButton("▼ 일정 접기")
         self.collapse_btn.setToolTip(
             "아래 일정 영역을 접어 달력을 크게 봅니다")
-        self.collapse_btn.clicked.connect(
-            lambda: self._set_day_panel_collapsed(True))
+        self.collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collapse_btn.clicked.connect(self._toggle_day_panel)
         day_header.addWidget(self.collapse_btn)
         panel_layout.addLayout(day_header)
 
@@ -408,9 +482,11 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(handler)
             self.bottom_buttons.append(btn)
             bar.addWidget(btn)
-        self.panel_toggle_btn = QPushButton("일정 접기")
+        self.panel_toggle_btn = QPushButton("▼ 일정 접기")
         self.panel_toggle_btn.setToolTip(
             "아래 일정 영역 접기/펼치기")
+        self.panel_toggle_btn.setCursor(
+            Qt.CursorShape.PointingHandCursor)
         self.panel_toggle_btn.clicked.connect(self._toggle_day_panel)
         self.bottom_buttons.append(self.panel_toggle_btn)
         bar.addWidget(self.panel_toggle_btn)
@@ -472,6 +548,16 @@ class MainWindow(QMainWindow):
                 f"border:none; background:transparent;"
                 f" color:{theme.muted}; font-size:{pt + 1}pt;"
                 f" padding:{scaled(6, pt)}px {scaled(10, pt)}px;")
+        # 일정 접기/펼치기 버튼은 눈에 띄게 강조색 버튼으로
+        toggle_style = (
+            f"background:{theme.accent}; color:{theme.on_accent};"
+            f" font-weight:bold; border:none;"
+            f" border-radius:{scaled(8, pt)}px;"
+            f" font-size:{pt + 1}pt;"
+            f" padding:{scaled(7, pt)}px {scaled(14, pt)}px;")
+        self.panel_toggle_btn.setStyleSheet(toggle_style)
+        if hasattr(self, "collapse_btn"):
+            self.collapse_btn.setStyleSheet(toggle_style)
         add_size = scaled(52, pt)
         self.add_btn.setFixedSize(add_size, add_size)
         self.add_btn.setStyleSheet(
@@ -493,6 +579,11 @@ class MainWindow(QMainWindow):
             self.theme = apply_theme(app, self.theme_mode, font_pt)
         self.calendar.set_theme(self.theme.dark)
         self.calendar.set_font_size(font_pt)
+        if hasattr(self, "splitter"):
+            self.splitter.setHandleWidth(scaled(14, font_pt))
+            handle = self.splitter.handle(1)
+            if handle is not None:
+                handle.update()
         if hasattr(self, "mini"):
             self.mini.apply_theme(self.theme.dark)
             self.mini.apply_font(font_pt)
@@ -525,7 +616,7 @@ class MainWindow(QMainWindow):
         elif sizes:
             initial = sizes
         else:
-            initial = [640, 220]
+            initial = [720, 200]
         self.splitter.setSizes(initial)
         # 창이 처음 배치될 때 크기 힌트로 덮이지 않게 표시 후 다시 적용
         self._splitter_initial_sizes = initial
@@ -566,9 +657,11 @@ class MainWindow(QMainWindow):
 
     def _update_panel_toggle_text(self) -> None:
         collapsed = getattr(self, "_day_panel_collapsed", False)
+        text = "▲ 일정 펼치기" if collapsed else "▼ 일정 접기"
         if hasattr(self, "panel_toggle_btn"):
-            self.panel_toggle_btn.setText(
-                "일정 펼치기" if collapsed else "일정 접기")
+            self.panel_toggle_btn.setText(text)
+        if hasattr(self, "collapse_btn"):
+            self.collapse_btn.setText(text)
 
     def eventFilter(self, obj, event):  # noqa: N802
         from PyQt6.QtCore import QEvent
