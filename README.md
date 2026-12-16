@@ -6,6 +6,17 @@
 
 <!-- 스크린샷: 여기에 실행 화면 이미지를 넣어주세요. 예) ![스크린샷](docs/screenshot.png) -->
 
+## 다운로드 (윈도우 실행 파일)
+
+설치 없이 바로 실행할 수 있는 exe 파일을 제공합니다.
+
+- **다운로드**: [CalendarMemo.exe](https://github.com/Kimtaeyoun0917/calendar-memo/releases/download/latest/CalendarMemo.exe)
+- 다운로드 후 더블클릭하면 바로 실행됩니다.
+- 서명이 없는 파일이라 윈도우 SmartScreen 경고가 뜰 수 있습니다.
+  "추가 정보" → "실행"을 누르면 됩니다.
+- main 브랜치가 업데이트될 때마다 GitHub Actions가 자동으로 새 exe를 빌드해
+  위 주소에 교체합니다.
+
 ## 기능
 
 - **월간 달력**: 일요일 빨강·토요일 파랑, 오늘 날짜 원형 강조, 선택 날짜 강조
