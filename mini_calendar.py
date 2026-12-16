@@ -143,11 +143,12 @@ class MiniCalendar(QWidget):
             marked = False
             if holiday_name(day):
                 fmt.setForeground(QBrush(QColor(self.theme.sunday)))
+                fmt.setFontWeight(QFont.Weight.Bold)
                 marked = True
             if events_by_date.get(day):
                 fmt.setFontWeight(QFont.Weight.Bold)
                 fmt.setBackground(
-                    QBrush(QColor(self.theme.selected_bg)))
+                    QBrush(QColor(self.theme.marked_bg)))
                 marked = True
             if marked:
                 qd = QDate(day.year, day.month, day.day)
@@ -196,7 +197,8 @@ class MiniCalendar(QWidget):
                     if ev.start_time else "")
             item = QListWidgetItem(f"{when}  {ev.title}")
             item.setData(Qt.ItemDataRole.UserRole, ev.id)
-            bg, fg, _accent = event_colors(ev.color, self.theme.dark)
+            bg, fg, _accent = event_colors(ev.color, self.theme.dark,
+                                           strong=True)
             item.setBackground(QBrush(QColor(bg)))
             item.setForeground(QBrush(QColor(fg)))
             self.event_list.addItem(item)

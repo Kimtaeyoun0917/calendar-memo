@@ -30,7 +30,11 @@ class Theme:
     on_accent: str
     sunday: str
     saturday: str
-    other_month: str
+    other_month: str       # 전월·익월 날짜 숫자 (흐리게)
+    other_month_bg: str    # 전월·익월 칸 배경 (이번 달과 구분)
+    count_bg: str          # 날짜별 일정 개수 배지 배경 (진하게)
+    count_fg: str          # 일정 개수 배지 글자
+    marked_bg: str         # 미니 달력 일정 있는 날 배경
     selected_bg: str
     hover: str
     memo_bg: str
@@ -45,13 +49,17 @@ LIGHT = Theme(
     surface_alt="#eef2f7",
     text="#1c2430",
     muted="#5a6577",
-    border="#d9e0ea",
+    border="#c3cedd",
     accent="#2563eb",
     on_accent="#ffffff",
-    sunday="#e53935",
-    saturday="#1e6fd9",
-    other_month="#b0b7c3",
-    selected_bg="#e3eefc",
+    sunday="#d92d20",
+    saturday="#175cd3",
+    other_month="#98a2b3",
+    other_month_bg="#e9edf2",
+    count_bg="#1e293b",
+    count_fg="#ffffff",
+    marked_bg="#b9d6fe",
+    selected_bg="#d6e6fd",
     hover="#e8eef7",
     memo_bg="#fff4d6",
     memo_border="#e8c96a",
@@ -70,7 +78,11 @@ DARK = Theme(
     on_accent="#ffffff",
     sunday="#ff7a72",
     saturday="#6db3ff",
-    other_month="#5b6575",
+    other_month="#4b5462",
+    other_month_bg="#0f1218",
+    count_bg="#e8ecf3",
+    count_fg="#161a21",
+    marked_bg="#33507e",
     selected_bg="#26334a",
     hover="#2c3542",
     memo_bg="#3a3220",
@@ -104,21 +116,60 @@ def scaled(base_px: float, font_pt: int) -> int:
     return max(1, round(base_px * font_pt / BASE_FONT_PT))
 
 
-def event_colors(hex_color: str, dark: bool) -> tuple[str, str, str]:
+def mix_colors(color_a: str, color_b: str, ratio_b: float) -> str:
+    """두 색을 섞는다. ratio_b가 클수록 color_b에 가까워진다."""
+    a, b = QColor(color_a), QColor(color_b)
+    if not a.isValid():
+        return color_b
+    if not b.isValid():
+        return color_a
+    r = min(1.0, max(0.0, ratio_b))
+    return QColor(
+        round(a.red() * (1 - r) + b.red() * r),
+        round(a.green() * (1 - r) + b.green() * r),
+        round(a.blue() * (1 - r) + b.blue() * r),
+    ).name()
+
+
+def event_colors(hex_color: str, dark: bool,
+                 strong: bool = False) -> tuple[str, str, str]:
     """일정 색상에서 (배경, 글자, 강조 바) 색을 만든다.
 
-    저장된 색상은 밝은 파스텔이라 다크 모드에서는 어둡게 눌러
-    글자가 읽히고 분류끼리도 구분되게 한다.
+    저장된 색상은 밝은 파스텔이라 그대로 쓰면 달력에서 눈에 잘
+    안 띈다. strong=True(달력 라벨·칩·목록)는 채도를 올리고
+    명도를 낮춰 진한 배경 + 흰 글자로 만들고, 카드용은 배경을
+    조금만 진하게 하고 글자를 같은 색 계열의 진한 색으로 만든다.
     """
     color = QColor(hex_color or "#dbeafe")
     if not color.isValid():
         color = QColor("#dbeafe")
-    if not dark:
-        return color.name(), LIGHT.chip_text, color.darker(160).name()
     hue, sat, _val, _alpha = color.getHsvF()
-    bg = QColor.fromHsvF(hue, min(0.55, sat + 0.25), 0.32)
-    fg = QColor.fromHsvF(hue, 0.25, 0.96)
-    accent = QColor.fromHsvF(hue, min(0.85, sat + 0.4), 0.85)
+    gray = sat < 0.08
+    if not dark:
+        if strong:
+            if gray:
+                return "#5b6472", "#ffffff", "#374151"
+            bg = QColor.fromHsvF(hue, 0.78, 0.66)
+            accent = QColor.fromHsvF(hue, 0.88, 0.52)
+            return bg.name(), "#ffffff", accent.name()
+        if gray:
+            return "#e2e8f0", "#1f2937", "#64748b"
+        bg = QColor.fromHsvF(hue, min(0.48, sat + 0.24), 0.97)
+        fg = QColor.fromHsvF(hue, 0.78, 0.27)
+        accent = QColor.fromHsvF(hue, 0.85, 0.62)
+        return bg.name(), fg.name(), accent.name()
+    if strong:
+        if gray:
+            return "#4b5563", "#ffffff", "#9ca3af"
+        bg = QColor.fromHsvF(hue, min(0.78, sat + 0.38), 0.50)
+        fg = QColor.fromHsvF(hue, 0.12, 1.0)
+        accent = QColor.fromHsvF(hue, 0.85, 0.92)
+        return bg.name(), fg.name(), accent.name()
+    if gray:
+        return "#333a46", "#e8ecf3", "#9ca3af"
+    bg = QColor.fromHsvF(hue, min(0.62, sat + 0.32), 0.38)
+    fg = QColor.fromHsvF(hue, 0.18, 0.98)
+    accent = QColor.fromHsvF(hue, 0.85, 0.9)
     return bg.name(), fg.name(), accent.name()
 
 
@@ -171,11 +222,8 @@ def _stylesheet(theme: Theme, font_pt: int) -> str:
         min-height: {scaled(28, font_pt)}px; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         height: 0; }}
-    QSplitter::handle {{ background: {theme.border}; }}
-    QSplitter::handle:vertical {{ height: {scaled(6, font_pt)}px;
-        margin: {scaled(2, font_pt)}px {scaled(24, font_pt)}px;
-        border-radius: {scaled(3, font_pt)}px; }}
-    QSplitter::handle:hover {{ background: {theme.accent}; }}
+    QSplitter::handle {{ background: transparent; }}
+    QSplitter::handle:vertical {{ height: {scaled(12, font_pt)}px; }}
     QToolTip {{ background: {theme.surface}; color: {theme.text};
         border: 1px solid {theme.border}; }}
     QCheckBox, QRadioButton {{ background: transparent;
