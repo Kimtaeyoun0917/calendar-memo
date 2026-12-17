@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from PyQt6.QtCore import QDate, Qt, pyqtSignal
+from PyQt6.QtCore import QDate, QEvent, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QTextCharFormat
 from PyQt6.QtWidgets import (
     QCalendarWidget,
@@ -43,6 +43,7 @@ class MiniCalendar(QWidget):
         self.theme = DARK if dark else LIGHT
         self.allow_close = False
         self._formatted: list[QDate] = []
+        self._drag_offset = None  # 빈 영역 드래그 이동용
 
         self.setWindowTitle("미니 달력")
         self.resize(320, 460)
@@ -103,6 +104,14 @@ class MiniCalendar(QWidget):
             f"color:{self.theme.muted};")
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
+
+        # 제목·요약 글자 영역을 잡고 끌면 창이 따라온다.
+        # (제목 표시줄 드래그는 윈도우 기본 동작으로 그대로 된다.
+        #  일정 추가 창이 떠 있어도 미니 달력을 치울 수 있게 하기 위함)
+        for label in (self.day_title, self.summary):
+            label.setToolTip("드래그해서 미니 달력 이동")
+            label.setCursor(Qt.CursorShape.OpenHandCursor)
+            label.installEventFilter(self)
 
         self._apply_always_top(self.top_check.isChecked())
         self.apply_font(font_pt)
@@ -258,6 +267,72 @@ class MiniCalendar(QWidget):
         self.setWindowFlags(flags)
         if was_visible:
             self.show()
+
+    # -- 드래그 이동 ---------------------------------------------------------
+    # 제목 표시줄뿐 아니라 창 빈 영역·제목/요약 글자 영역을 잡고
+    # 끌어도 이동한다. 일정 추가/수정 창이 떠 있는 동안에도 동작한다
+    # (편집 창은 메인 창만 막는 창 모달이라 이 창은 조작 가능).
+
+    def _drag_start(self, global_pos) -> None:
+        self._drag_offset = global_pos - self.frameGeometry().topLeft()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def _drag_move(self, global_pos) -> None:
+        if self._drag_offset is None:
+            return
+        target = global_pos - self._drag_offset
+        # pos()는 프레임 안쪽 좌표라 프레임과의 차이를 보정한다.
+        frame = self.frameGeometry()
+        self.move(self.pos() + (target - frame.topLeft()))
+
+    def _drag_end(self) -> None:
+        if self._drag_offset is None:
+            return
+        self._drag_offset = None
+        self.unsetCursor()
+        # 옮긴 자리를 바로 저장해 '마지막 위치' 모드·재실행에 반영한다.
+        self.settings.setValue("mini_geometry", self.saveGeometry())
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self._drag_offset is not None and (
+                event.buttons() & Qt.MouseButton.LeftButton):
+            self._drag_move(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_end()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        # 제목·요약 라벨 위 드래그를 창 이동으로 바꾼다.
+        if obj in (getattr(self, "day_title", None),
+                   getattr(self, "summary", None)):
+            if (event.type() == QEvent.Type.MouseButtonPress
+                    and event.button() == Qt.MouseButton.LeftButton):
+                self._drag_start(event.globalPosition().toPoint())
+                return True
+            if (event.type() == QEvent.Type.MouseMove
+                    and self._drag_offset is not None
+                    and event.buttons() & Qt.MouseButton.LeftButton):
+                self._drag_move(event.globalPosition().toPoint())
+                return True
+            if (event.type() == QEvent.Type.MouseButtonRelease
+                    and event.button() == Qt.MouseButton.LeftButton):
+                self._drag_end()
+                return True
+        return super().eventFilter(obj, event)
 
     def closeEvent(self, event):  # noqa: N802
         self.settings.setValue("mini_geometry", self.saveGeometry())

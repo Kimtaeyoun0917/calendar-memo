@@ -1136,11 +1136,55 @@ class MainWindow(QMainWindow):
 
     # -- 일정 추가/수정/삭제 ---------------------------------------------------
 
+    def _raise_event_dialog(self) -> bool:
+        """편집 창이 열려 있으면 앞으로 끌어오고 True를 반환한다.
+
+        창 순서 정리: 미니 달력 < 일정 편집 창 < 알람 팝업/알림창.
+        편집 창은 최상단이라 미니 달력에 가려지지 않고, 알람은
+        그 위로 다시 올려 편집 중에도 확인할 수 있게 한다.
+        """
+        dialog = getattr(self, "_event_dialog", None)
+        if dialog is None or not dialog.isVisible():
+            return False
+        dialog.raise_()
+        dialog.activateWindow()
+        self._raise_alarms()
+        return True
+
+    def _raise_alarms(self) -> None:
+        """열려 있는 알람 팝업/알림창을 편집 창 위로 올린다."""
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None:
+            return
+        for popup in list(scheduler.open_popups.values()):
+            if popup.isVisible():
+                popup.raise_()
+        for toast in list(scheduler.open_toasts.values()):
+            if toast.isVisible():
+                toast.raise_()
+
+    def _open_event_dialog(self, dialog: EventDialog) -> None:
+        """일정 추가/수정 창을 연다. 이미 열려 있으면 중복으로 열지 않고
+        기존 창을 앞으로 가져온다 (미니 달력이 편집 중에도 조작
+        가능해져서 추가 버튼을 또 누를 수 있기 때문)."""
+        if self._raise_event_dialog():
+            dialog.deleteLater()
+            return
+        self._event_dialog = dialog
+        # 편집 창이 뜬 직후, 이미 떠 있던 알람이 그 아래로 깔리지
+        # 않게 한 번 더 위로 올린다 (알람 자체 타이머도 계속 올린다).
+        QTimer.singleShot(0, self._raise_alarms)
+        try:
+            if dialog.exec() == EventDialog.DialogCode.Accepted:
+                self._apply_dialog(dialog)
+        finally:
+            self._event_dialog = None
+            dialog.deleteLater()
+
     def _add_event(self, day: date, prefill: dict | None = None) -> None:
         dialog = EventDialog(self.store, day, parent=self,
                              settings=self.settings, prefill=prefill)
-        if dialog.exec() == EventDialog.DialogCode.Accepted:
-            self._apply_dialog(dialog)
+        self._open_event_dialog(dialog)
 
     def _add_event_at_hour(self, day: date, start: time) -> None:
         from datetime import timedelta
@@ -1179,8 +1223,7 @@ class MainWindow(QMainWindow):
             return
         dialog = EventDialog(self.store, event.date, event=event,
                              parent=self, settings=self.settings)
-        if dialog.exec() == EventDialog.DialogCode.Accepted:
-            self._apply_dialog(dialog)
+        self._open_event_dialog(dialog)
 
     def _delete_selected(self) -> None:
         event_id = self._selected_event_id()
@@ -1241,6 +1284,11 @@ class MainWindow(QMainWindow):
         바꾸면 삭제·복제·공유 등을 고르는 기존 메뉴가 열린다.
         달력 라벨·일정 카드·미니 달력 목록이 모두 이 경로를 쓴다.
         """
+        # 편집 창이 열려 있으면 그 창을 앞으로만 가져온다.
+        # (미니 달력은 편집 중에도 조작 가능하지만, 편집 중인 일정을
+        #  삭제·복제하는 등 겹치는 조작은 막는다. 드래그 이동은 가능)
+        if self._raise_event_dialog():
+            return
         # 라벨은 우클릭 press와 contextMenu 이벤트를 모두 보낼 수
         # 있어, 같은 일정의 연속 발화는 한 번만 처리한다.
         now = datetime.now().timestamp()
@@ -2358,6 +2406,8 @@ class MainWindow(QMainWindow):
                     self.mini.show()
                 bring_to_front(
                     self.mini, topmost=self.mini.top_check.isChecked())
+                # 편집 창이 열려 있으면 미니 달력보다 위에 남게 한다.
+                self._raise_event_dialog()
                 self.settings.setValue("mini_visible", True)
 
         run_guarded("미니 달력 켜기/끄기", _toggle)
