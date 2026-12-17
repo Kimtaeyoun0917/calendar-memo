@@ -1610,6 +1610,130 @@ def main():
           == str(_cmemo_path.resolve())
           and _share_path_from_args(["--minimized"]) is None)
 
+    print("[편집 창 순서·미니 달력 드래그]")
+    from PyQt6.QtCore import QPoint as _QPoint
+    from PyQt6.QtCore import QTimer as _QTimer
+    from PyQt6.QtTest import QTest as _QTest
+    from PyQt6.QtWidgets import QApplication as _QApp
+
+    # 앞 검사들이 바꿔 둔 exec 몽키패치를 걷어내 실제 모달 루프를 쓴다
+    # (sip 메서드 디스크립터를 클래스에 되돌려 넣으면 호출이 깨진다)
+    if "exec" in EventDialog.__dict__:
+        del EventDialog.exec
+    win.mini.top_check.setChecked(True)
+    win.mini.move(60, 60)
+    win.mini.show()
+    app.processEvents()
+    _mini_start = win.mini.pos()
+    _order = {}
+
+    def _during_editor():
+        try:
+            dlg = win._event_dialog
+            _order["dialog"] = dlg
+            _order["topmost"] = bool(
+                dlg.windowFlags()
+                & Qt.WindowType.WindowStaysOnTopHint)
+            _order["mini_topmost"] = bool(
+                win.mini.windowFlags()
+                & Qt.WindowType.WindowStaysOnTopHint)
+            _order["modality"] = dlg.windowModality()
+            _order["modal_widget"] = _QApp.activeModalWidget()
+            # 미니 달력을 다시 불러와도 편집 창이 위에 남아야 한다
+            win.mini.raise_()
+            _order["raise_ok"] = win._raise_event_dialog()
+            # 편집 중 추가/수정을 또 눌러도 창이 중복으로 열리지 않는다
+            win._add_event(today)
+            win._edit_event_by_id(meeting.id)
+            _order["same_dialog"] = win._event_dialog is dlg
+            _order["dialog_count"] = len([
+                w for w in _QApp.topLevelWidgets()
+                if isinstance(w, EventDialog) and w.isVisible()])
+            # 편집 창이 떠 있는 동안 미니 달력을 드래그로 옮긴다
+            _center = win.mini.day_title.rect().center()
+            _QTest.mousePress(win.mini.day_title,
+                              Qt.MouseButton.LeftButton,
+                              Qt.KeyboardModifier.NoModifier, _center)
+            _QTest.mouseMove(win.mini.day_title,
+                             _center + _QPoint(70, 45))
+            _QTest.mouseRelease(win.mini.day_title,
+                                Qt.MouseButton.LeftButton,
+                                Qt.KeyboardModifier.NoModifier,
+                                _center + _QPoint(70, 45))
+            app.processEvents()
+            _order["mini_moved"] = win.mini.pos() - _mini_start
+            # 알람 팝업은 편집 창 위로 올라오고 눌러서 확인할 수 있다
+            _popup = AlarmPopup(
+                Alarm(id=987654, event_id=meeting.id,
+                      alarm_time=time(9, 30), repeat_type="once",
+                      start_date=today, offset_minutes=0),
+                today, meeting)
+            win.scheduler.open_popups[(987654, today)] = _popup
+            _popup.show()
+            win._raise_event_dialog()
+            app.processEvents()
+            _order["alarm_topmost"] = bool(
+                _popup.windowFlags()
+                & Qt.WindowType.WindowStaysOnTopHint)
+            _order["alarm_visible"] = _popup.isVisible()
+            _popup.confirm_btn.click()
+            app.processEvents()
+            _order["alarm_confirmed"] = not _popup.isVisible()
+            win.scheduler.open_popups.pop((987654, today), None)
+            # 저장하고 닫는다
+            dlg.title_edit.setText("편집 순서 테스트 일정")
+            dlg._on_save()
+        except Exception as exc:  # 모달 안에서 죽지 않게 기록만 한다
+            _order["error"] = repr(exc)
+            if win._event_dialog is not None:
+                win._event_dialog.reject()
+
+    _QTimer.singleShot(50, _during_editor)
+    win._add_event(today)  # 실제 exec() 모달 루프 실행
+    app.processEvents()
+    check("편집 창 실제 실행 중 검사 오류 없음",
+          "error" not in _order)
+    if "error" in _order:
+        print("   ", _order["error"])
+    check("편집 창 최상단 (미니 달력보다 위)",
+          _order.get("topmost") and _order.get("mini_topmost")
+          and _order.get("raise_ok"))
+    check("편집 창은 메인 창만 막는 창 모달",
+          _order.get("modality") == Qt.WindowModality.WindowModal
+          and _order.get("modal_widget") is _order.get("dialog"))
+    check("편집 창 중복 열림 방지",
+          _order.get("same_dialog")
+          and _order.get("dialog_count") == 1)
+    check("편집 중 미니 달력 드래그 이동",
+          _order.get("mini_moved") is not None
+          and _order["mini_moved"].x() >= 60
+          and _order["mini_moved"].y() >= 35)
+    check("알람 팝업이 편집 창 위에서 확인 가능",
+          _order.get("alarm_topmost")
+          and _order.get("alarm_visible")
+          and _order.get("alarm_confirmed"))
+    check("편집 창 저장 정상",
+          any(ev.title == "편집 순서 테스트 일정"
+              for ev in store.events_on(today))
+          and win._event_dialog is None)
+
+    # 취소 경로: 닫으면 아무것도 추가되지 않는다
+    _before_cancel_count = len(store.list_all_events())
+
+    def _cancel_editor():
+        if win._event_dialog is not None:
+            win._event_dialog.title_edit.setText("취소될 일정")
+            win._event_dialog.reject()
+
+    _QTimer.singleShot(50, _cancel_editor)
+    win._add_event(today)
+    app.processEvents()
+    check("편집 창 취소 정상",
+          len(store.list_all_events()) == _before_cancel_count
+          and win._event_dialog is None)
+    win.mini.hide()
+    app.processEvents()
+
     print("[종료 경로]")
     win.mini.allow_close = True
     win._force_quit = True

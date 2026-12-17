@@ -166,6 +166,14 @@ class EventDialog(QDialog):
         self._color_touched = False
 
         self.setWindowTitle("일정 수정" if event else "일정 추가")
+        # 창 순서: 미니 달력(항상 위) < 일정 편집 창 < 알람 팝업.
+        # 편집 창도 최상단으로 올려 미니 달력이 가리지 않게 하고,
+        # 알람 팝업은 자체 타이머로 계속 다시 올라와 이 창 위에 뜬다.
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        # 메인 창만 막는 창 모달: 미니 달력은 편집 중에도 드래그로
+        # 옮길 수 있고, 알람 팝업도 눌러서 확인할 수 있다.
+        # (앱 전체 모달이면 미니 달력·알람 조작까지 막힌다.)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setMinimumWidth(660)
         self.setAcceptDrops(True)
 
