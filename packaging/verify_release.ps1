@@ -112,7 +112,7 @@ Set-Content -Path $keepFile -Value "keep" -Encoding UTF8
 # ---------- Test A: clean silent install -> files / shortcuts / startup / uninstall entry / self-test / uninstall ----------
 $dirA = Join-Path $env:RUNNER_TEMP "cm_verify_clean"
 if (Test-Path $dirA) { Remove-Item -Recurse -Force $dirA }
-Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "CalendarMemo" -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "CalendarMemo" -ErrorAction SilentlyContinue
 
 $code = Invoke-SilentInstall $setupFull $dirA
 Assert-True ($code -eq 0) "clean install exit code $code"
