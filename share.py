@@ -203,10 +203,6 @@ def build_share_text(event: dict) -> str:
     repeat = _repeat_label(fields["repeat_rule"])
     if repeat:
         lines.append(f"반복: {repeat}")
-    if fields["location"].strip():
-        lines.append(f"장소: {fields['location'].strip()}")
-    if fields["category"].strip():
-        lines.append(f"분류: {fields['category'].strip()}")
     if fields["memo"].strip():
         lines.append("")
         lines.append("메모:")
@@ -635,9 +631,6 @@ def _event_card_html(entry: dict, index: int, multi: bool) -> str:
     repeat = _repeat_label(fields["repeat_rule"])
     if repeat:
         rows.append(f"<dt>반복</dt><dd>{html.escape(repeat)}</dd>")
-    if fields["location"].strip():
-        rows.append(
-            f"<dt>장소</dt><dd>{_linkify_html(fields['location'].strip())}</dd>")
     alarm_labels = []
     for alarm in entry.get("alarms") or []:
         if not alarm.get("enabled"):
@@ -651,11 +644,6 @@ def _event_card_html(entry: dict, index: int, multi: bool) -> str:
     if alarm_labels:
         rows.append(
             f"<dt>알람</dt><dd>{html.escape(', '.join(alarm_labels))}</dd>")
-
-    chip = ""
-    if fields["category"].strip():
-        chip = (f'<span class="chip">'
-                f'{html.escape(fields["category"].strip())}</span>')
 
     memo_html = ""
     if fields["memo"].strip():
@@ -676,7 +664,6 @@ def _event_card_html(entry: dict, index: int, multi: bool) -> str:
     return f"""<main class="card">
 <div class="accent" style="background:{accent}"></div>
 <div class="body">
-{chip}
 <h1>{_linkify_html(title)}</h1>
 <dl>
 {chr(10).join(rows)}
@@ -1198,10 +1185,6 @@ def events_to_ics(events: list[dict]) -> str:
         lines.append(f"SUMMARY:{_ics_escape(fields['title'])}")
         if fields["memo"]:
             lines.append(f"DESCRIPTION:{_ics_escape(fields['memo'])}")
-        if fields["location"]:
-            lines.append(f"LOCATION:{_ics_escape(fields['location'])}")
-        if fields["category"]:
-            lines.append(f"CATEGORIES:{_ics_escape(fields['category'])}")
         if _COLOR_RE.match(fields["color"]):
             lines.append(f"COLOR:{fields['color']}")
         lines.append("END:VEVENT")

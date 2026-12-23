@@ -531,6 +531,10 @@ def _span_minutes(start: time, end: Optional[time]) -> tuple[int, int]:
     end_min = _minutes(end)
     if end_min < start_min:
         end_min += 24 * 60  # "22시부터 6시까지" 같은 밤샘 일정
+    if end_min == start_min:
+        # 시작=종료(기본값)인 일정도 그 시각을 1분 차지하는 것으로 보고
+        # 같은 시각 일정과 겹침을 알려 준다.
+        end_min += 1
     return start_min, end_min
 
 

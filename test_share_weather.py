@@ -79,13 +79,15 @@ def test_share_text():
     check("날짜/요일 포함 (2026-12-16은 수요일)",
           "2026년 12월 16일 (수요일)" in text)
     check("시간 포함", "10:00 ~ 11:30" in text)
-    check("장소 포함", "대전 서구" in text)
+    check("장소·분류는 공유 텍스트에서 제외 (기능 삭제)",
+          "대전 서구" not in text and "병원" not in text
+          and "장소:" not in text and "분류:" not in text)
     check("메모 포함", "보험증 챙기기" in text)
 
     all_day = build_share_text(make_event(all_day=True, start_time=None,
-                                          end_time=None, memo="", location=""))
+                                          end_time=None, memo=""))
     check("종일 표시", "종일" in all_day)
-    check("빈 메모/장소는 생략", "메모:" not in all_day and "장소:" not in all_day)
+    check("빈 메모는 생략", "메모:" not in all_day)
 
     repeat = build_share_text(make_event(repeat_rule=make_rule(
         weekdays=[0, 2], end_type="until", until="2027-01-31")))
@@ -368,8 +370,18 @@ def test_ics_roundtrip():
     check("날짜/시간 왕복", first["date"] == "2026-12-16"
           and first["start_time"] == "10:00" and first["end_time"] == "11:00")
     check("메모 줄바꿈/이스케이프 왕복", first["memo"] == memo)
-    check("장소/분류/색상 왕복", first["location"] == "대전 서구"
-          and first["category"] == "병원" and first["color"] == "#fde68a")
+    check("색상 왕복", first["color"] == "#fde68a")
+    check("장소/분류는 ICS로 내보내지 않음 (기능 삭제)",
+          "LOCATION:" not in ics and "CATEGORIES:" not in ics)
+    # 예전에 만든 ICS에 남아 있던 장소·분류도 읽을 때는 오류 없이 받아들인다.
+    legacy_ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+                  "BEGIN:VEVENT\r\nDTSTART:20261216T100000\r\n"
+                  "SUMMARY:엣날 일정\r\nLOCATION:대전 서구\r\n"
+                  "CATEGORIES:병원\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    legacy = parse_ics(legacy_ics)
+    check("옛 ICS의 장소/분류도 하위 호환 파싱",
+          len(legacy) == 1 and legacy[0]["location"] == "대전 서구"
+          and legacy[0]["category"] == "병원")
     check("반복 규칙 왕복", first["repeat_rule"] == events[0]["repeat_rule"])
     check("id 왕복", first["id"] == 7)
     second = parsed[1]

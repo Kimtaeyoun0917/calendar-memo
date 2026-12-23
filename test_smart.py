@@ -235,6 +235,13 @@ def test_find_conflicts():
           find_conflicts([make_event(9, day, all_day=True)],
                          day, None, None) == [])
     check("빈 목록", find_conflicts([], day, time(10, 0), None) == [])
+    # 시작=종료인 일정끼리도 같은 시각이면 충돌로 본다
+    check("시작=종료 일정 같은 시각 충돌",
+          ids(find_conflicts([make_event(10, day, time(9, 0), time(9, 0))],
+                             day, time(9, 0), time(9, 0))) == [10])
+    check("시작=종료 일정이라도 다른 시각은 충돌 아님",
+          find_conflicts([make_event(10, day, time(9, 0), time(9, 0))],
+                         day, time(9, 1), time(9, 1)) == [])
 
 
 def test_default_start_time():

@@ -1,12 +1,15 @@
-"""빠른 시간 선택 위젯.
+"""빠른 시간 선택 + 직접 입력 위젯.
 
-시간 입력칸 옆 버튼을 누르면 "시"와 "분"을 버튼 그리드로
-빠르게 고를 수 있는 팝업이 뜬다.
+시간을 키보드로 직접 타이핑할 수 있고(예: 09:30, 1430, 14:30, 오후 2시 30분),
+옆의 🕐 버튼을 누르면 "시"와 "분"을 버튼 그리드로 빠르게 고를 수 있는
+팝업이 뜬다.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import time as dtime
+from typing import Optional
 
 from PyQt6.QtCore import QTime, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -14,11 +17,91 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
-    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
+
+_COLON_RE = re.compile(r"^(\d{1,2})\s*:\s*(\d{1,2})$")
+_KOREAN_RE = re.compile(r"^(\d{1,2})\s*시\s*(?:(\d{1,2})\s*분?)?$")
+_GAP_RE = re.compile(r"^(\d{1,2})\s+(\d{1,2})$")
+_DIGITS_RE = re.compile(r"^\d{1,4}$")
+
+_MERIDIEM_LABELS = (
+    ("오전", "am"), ("오후", "pm"),
+    ("a.m.", "am"), ("p.m.", "pm"),
+    ("am", "am"), ("pm", "pm"),
+)
+
+
+def parse_time_text(text: str) -> Optional[dtime]:
+    """사람이 타이핑한 시간 문자열을 time으로 바꾼다. 못 읽으면 None.
+
+    받아들이는 예: 09:30 / 9:30 / 1430 / 930 / 14 / 9 / 14시 30분 /
+    오후 2시 / PM 2:30 / 2:30pm
+    """
+    if text is None:
+        return None
+    s = str(text).strip()
+    if not s:
+        return None
+    s = s.replace("：", ":").replace("．", ":").replace("。", ":")
+
+    meridiem: Optional[str] = None
+    low = s.lower()
+    for label, kind in _MERIDIEM_LABELS:
+        if low.startswith(label):
+            meridiem = kind
+            s = s[len(label):].strip()
+            break
+        if low.endswith(label):
+            meridiem = kind
+            s = s[:-len(label)].strip()
+            break
+    if not s:
+        return None
+
+    hour: Optional[int] = None
+    minute: Optional[int] = None
+    m = _COLON_RE.match(s)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+    else:
+        m = _KOREAN_RE.match(s)
+        if m:
+            hour = int(m.group(1))
+            minute = int(m.group(2)) if m.group(2) is not None else 0
+        else:
+            m = _GAP_RE.match(s)
+            if m:
+                hour, minute = int(m.group(1)), int(m.group(2))
+            elif _DIGITS_RE.match(s):
+                if len(s) <= 2:
+                    hour, minute = int(s), 0
+                else:
+                    # 930 -> 9:30, 1430 -> 14:30
+                    hour, minute = int(s[:-2]), int(s[-2:])
+    if hour is None or minute is None:
+        return None
+
+    if meridiem == "pm":
+        if not 1 <= hour <= 12:
+            return None
+        if hour < 12:
+            hour += 12
+    elif meridiem == "am":
+        if not 1 <= hour <= 12:
+            return None
+        if hour == 12:
+            hour = 0
+
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        return None
+    try:
+        return dtime(hour, minute)
+    except ValueError:
+        return None
 
 
 class _TimePopup(QWidget):
@@ -139,7 +222,7 @@ class _TimePopup(QWidget):
 
 
 class TimePicker(QWidget):
-    """QTimeEdit + 빠른 선택 팝업 버튼 묶음."""
+    """직접 입력할 수 있는 시간 칸 + 빠른 선택 팝업 버튼 묶음."""
 
     timeChanged = pyqtSignal(QTime)  # noqa: N815 (Qt 스타일)
 
@@ -149,8 +232,17 @@ class TimePicker(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
-        self.edit = QTimeEdit()
-        self.edit.setDisplayFormat("HH:mm")
+        self._hour = 0
+        self._minute = 0
+        self._setting = False
+
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("HH:MM")
+        self.edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.edit.setMaximumWidth(88)
+        self.edit.setToolTip(
+            "시간을 직접 입력하세요 (예: 09:30, 1430).\n"
+            "🕐 버튼으로 시·분을 고를 수도 있습니다.")
         layout.addWidget(self.edit)
 
         self.pick_button = QPushButton("🕐")
@@ -160,25 +252,62 @@ class TimePicker(QWidget):
         layout.addWidget(self.pick_button)
 
         if value is not None:
-            self.set_time(value)
-        self.edit.timeChanged.connect(self.timeChanged.emit)
+            self._apply_value(value, emit=False)
+        else:
+            self._apply_value(dtime(0, 0), emit=False)
+        self.edit.textChanged.connect(self._on_text_changed)
+        self.edit.editingFinished.connect(self._on_editing_finished)
         self._popup = None
 
     def time(self) -> QTime:
-        return self.edit.time()
+        return QTime(self._hour, self._minute)
 
     def time_value(self) -> dtime:
-        t = self.edit.time()
-        return dtime(t.hour(), t.minute())
+        return dtime(self._hour, self._minute)
 
     def set_time(self, value: dtime | QTime) -> None:
-        if isinstance(value, dtime):
-            value = QTime(value.hour, value.minute)
-        self.edit.setTime(value)
+        self._apply_value(value, emit=True)
+
+    def _apply_value(self, value: dtime | QTime, emit: bool = True,
+                     update_text: bool = True) -> None:
+        if isinstance(value, QTime):
+            hour, minute = value.hour(), value.minute()
+        else:
+            hour, minute = value.hour, value.minute
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            return
+        changed = (hour, minute) != (self._hour, self._minute)
+        self._hour, self._minute = hour, minute
+        if update_text:
+            text = f"{hour:02d}:{minute:02d}"
+            if self.edit.text() != text:
+                self._setting = True
+                self.edit.setText(text)
+                self._setting = False
+        if changed and emit:
+            self.timeChanged.emit(QTime(hour, minute))
+
+    def _on_text_changed(self, text: str) -> None:
+        if self._setting:
+            return
+        parsed = parse_time_text(text)
+        if parsed is None:
+            return
+        # 입력 중에는 사용자가 쓴 글자(예: "1430")를 그대로 두고
+        # 시간 값만 바꾼다. 칸을 벗어나면 "HH:MM"으로 정리된다.
+        self._apply_value(parsed, emit=True, update_text=False)
+
+    def _on_editing_finished(self) -> None:
+        parsed = parse_time_text(self.edit.text())
+        if parsed is None:
+            # 잘못 적었으면 마지막으로 유효했던 시간으로 되돌린다.
+            self._apply_value(dtime(self._hour, self._minute), emit=False)
+            return
+        self._apply_value(parsed, emit=True)
 
     # QTimeEdit 호환 별칭
     def setTime(self, value: QTime) -> None:  # noqa: N802
-        self.edit.setTime(value)
+        self.set_time(value)
 
     def setEnabled(self, enabled: bool) -> None:  # noqa: N802
         super().setEnabled(enabled)
@@ -186,8 +315,8 @@ class TimePicker(QWidget):
         self.pick_button.setEnabled(enabled)
 
     def _open_popup(self) -> None:
-        self._popup = _TimePopup(self.edit.time(), parent=self)
-        self._popup.picked.connect(self.edit.setTime)
+        self._popup = _TimePopup(self.time(), parent=self)
+        self._popup.picked.connect(self.set_time)
         pos = self.mapToGlobal(self.rect().bottomLeft())
         self._popup.move(pos)
         self._popup.show()

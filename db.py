@@ -66,6 +66,8 @@ class Event:
     #  "end_type": "never|until|count", "until": "YYYY-MM-DD"|None,
     #  "count": int|None}
     repeat_rule: Optional[dict] = None
+    # '이 일정만 삭제'로 건너뛴 회차 날짜들 ("YYYY-MM-DD" 목록)
+    excluded_dates: Optional[list[str]] = None
 
 
 @dataclass
@@ -262,6 +264,10 @@ def occurs_on(event: Event, day: date) -> bool:
     """이 일정이 해당 날짜에 발생하는가 (반복 포함)."""
     if not isinstance(event.date, date) or day < event.date:
         return False
+    excluded = getattr(event, "excluded_dates", None)
+    if excluded:
+        if day.isoformat() in excluded or day in excluded:
+            return False
     if event.repeat_rule:
         return rule_occurs_on(event.repeat_rule, event.date, day)
     if event.repeat_until is not None and day > event.repeat_until:
@@ -290,6 +296,45 @@ def next_occurrence(event: Event, from_day: date) -> Optional[date]:
             return day
         day += timedelta(days=1)
     return None
+
+
+def count_rule_occurrences(rule: dict, start: date, until: date) -> int:
+    """start부터 until까지 반복 규칙과 맞는 날짜 수 (종료 조건은 세지 않음).
+
+    '이 일정 이후 모두 삭제'에서 횟수(count) 종료 규칙의 새 횟수를
+    구할 때 쓴다.
+    """
+    if not isinstance(rule, dict) or not isinstance(start, date) \
+            or not isinstance(until, date) or until < start:
+        return 0
+    count = 0
+    day = start
+    for _ in range(366 * 100):
+        if day > until:
+            break
+        if _rule_matches(rule, start, day):
+            count += 1
+        day += timedelta(days=1)
+    return count
+
+
+def _parse_excluded_list(raw) -> Optional[list[str]]:
+    """excluded_dates 저장값(JSON 목록 또는 목록)을 날짜 문자열 목록으로."""
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(raw, (list, tuple, set)):
+        return None
+    dates = []
+    for item in raw:
+        parsed = _parse_date(item)
+        if parsed is not None:
+            dates.append(parsed.isoformat())
+    return sorted(set(dates)) or None
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +463,7 @@ class Store:
             "category": "TEXT NOT NULL DEFAULT ''",
             "location": "TEXT NOT NULL DEFAULT ''",
             "repeat_rule": "TEXT",
+            "excluded_dates": "TEXT",
         }
         for name, decl in additions.items():
             if name not in cols:
@@ -459,18 +505,26 @@ class Store:
             return date.fromisoformat(ev.repeat_rule["until"])
         return ev.repeat_until
 
+    @staticmethod
+    def _excluded_json(ev: Event) -> Optional[str]:
+        dates = _parse_excluded_list(ev.excluded_dates)
+        if not dates:
+            return None
+        return json.dumps(dates, ensure_ascii=False)
+
     def add_event(self, ev: Event) -> int:
         now = _fmt_dt(datetime.now())
         cur = self.conn.execute(
             "INSERT INTO events(title, date, start_time, end_time, all_day,"
             " memo, color, repeat_type, repeat_until, category, location,"
-            " repeat_rule, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " repeat_rule, excluded_dates, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (ev.title, _fmt_date(ev.date), _fmt_time(ev.start_time),
              _fmt_time(ev.end_time), int(ev.all_day), ev.memo, ev.color,
              ev.repeat_type,
              _fmt_date(self._effective_repeat_until(ev)),
-             ev.category, ev.location, self._rule_json(ev), now, now),
+             ev.category, ev.location, self._rule_json(ev),
+             self._excluded_json(ev), now, now),
         )
         self.conn.commit()
         ev.id = cur.lastrowid
@@ -481,13 +535,14 @@ class Store:
         self.conn.execute(
             "UPDATE events SET title=?, date=?, start_time=?, end_time=?,"
             " all_day=?, memo=?, color=?, repeat_type=?, repeat_until=?,"
-            " category=?, location=?, repeat_rule=?,"
+            " category=?, location=?, repeat_rule=?, excluded_dates=?,"
             " updated_at=? WHERE id=?",
             (ev.title, _fmt_date(ev.date), _fmt_time(ev.start_time),
              _fmt_time(ev.end_time), int(ev.all_day), ev.memo, ev.color,
              ev.repeat_type,
              _fmt_date(self._effective_repeat_until(ev)),
              ev.category, ev.location, self._rule_json(ev),
+             self._excluded_json(ev),
              _fmt_dt(datetime.now()), ev.id),
         )
         self.conn.commit()
@@ -502,6 +557,80 @@ class Store:
             "UPDATE events SET deleted_at=? WHERE id=?",
             (_fmt_dt(datetime.now()), event_id))
         self.conn.commit()
+
+    def _set_excluded_dates(self, event_id: int,
+                            dates: Optional[list[str]]) -> None:
+        dates = _parse_excluded_list(dates)
+        self.conn.execute(
+            "UPDATE events SET excluded_dates=?, updated_at=? WHERE id=?",
+            (json.dumps(dates, ensure_ascii=False) if dates else None,
+             _fmt_dt(datetime.now()), event_id))
+        self.conn.commit()
+
+    def delete_occurrence(self, event_id: int, occurrence: date,
+                          scope: str = "one") -> None:
+        """반복 일정의 회차 단위 삭제.
+
+        scope:
+          "one"       선택한 회차만 삭제(건너뛰기)
+          "following" 선택한 회차부터 그 이후 반복을 끝낸다
+          "all"       반복 전체를 휴지통으로 보낸다
+        """
+        event = self.get_event(event_id)
+        if event is None or event.deleted_at is not None:
+            return
+        if not isinstance(occurrence, date):
+            occurrence = _parse_date(occurrence)
+        if occurrence is None:
+            return
+        if scope == "all" or not is_repeating(event):
+            self.delete_event(event_id)
+            return
+        if scope == "one":
+            dates = _parse_excluded_list(event.excluded_dates) or []
+            iso = occurrence.isoformat()
+            if iso not in dates:
+                dates.append(iso)
+            self._set_excluded_dates(event_id, dates)
+            return
+        if scope != "following":
+            raise ValueError(f"알 수 없는 삭제 범위: {scope}")
+        if occurrence <= event.date:
+            # 첫 회차부터 지우면 남는 회차가 없다 -> 전체 삭제
+            self.delete_event(event_id)
+            return
+        edge = occurrence - timedelta(days=1)
+        if event.repeat_rule:
+            rule = dict(event.repeat_rule)
+            end_type = rule.get("end_type", "never")
+            if end_type == "count":
+                kept = count_rule_occurrences(rule, event.date, edge)
+                if kept <= 0:
+                    self.delete_event(event_id)
+                    return
+                rule["count"] = kept
+            else:
+                until = edge
+                if end_type == "until" and rule.get("until"):
+                    try:
+                        existing = date.fromisoformat(str(rule["until"]))
+                        if existing < until:
+                            until = existing
+                    except ValueError:
+                        pass
+                rule["end_type"] = "until"
+                rule["until"] = until.isoformat()
+                rule["count"] = None
+            event.repeat_rule = rule
+        else:
+            if event.repeat_until is not None \
+                    and event.repeat_until < edge:
+                edge = event.repeat_until
+            event.repeat_until = edge
+        dates = [d for d in (_parse_excluded_list(event.excluded_dates) or [])
+                 if d < occurrence.isoformat()]
+        event.excluded_dates = dates or None
+        self.update_event(event)
 
     def restore_event(self, event_id: int) -> None:
         """휴지통에서 일정을 복원한다."""
@@ -648,6 +777,8 @@ class Store:
             category=(row["category"] or "") if "category" in keys else "",
             location=(row["location"] or "") if "location" in keys else "",
             repeat_rule=rule,
+            excluded_dates=_parse_excluded_list(
+                row["excluded_dates"] if "excluded_dates" in keys else None),
         )
 
     # -- 첨부파일 -------------------------------------------------------------
@@ -925,6 +1056,7 @@ def event_to_dict(ev: Event) -> dict:
         "repeat_rule": ev.repeat_rule,
         "repeat_type": ev.repeat_type,
         "repeat_until": _fmt_date(ev.repeat_until),
+        "excluded_dates": list(ev.excluded_dates or []),
     }
 
 
@@ -956,4 +1088,5 @@ def event_from_dict(data: dict) -> Event:
         repeat_until=_parse_date(data.get("repeat_until"))
         if isinstance(data.get("repeat_until"), str)
         else data.get("repeat_until"),
+        excluded_dates=_parse_excluded_list(data.get("excluded_dates")),
     )

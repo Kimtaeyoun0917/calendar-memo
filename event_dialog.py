@@ -2,7 +2,7 @@
 
 메모, 이미지·파일 첨부(드래그&드롭 포함), 반복과 알람을 한 영역에서
 설정하는 통합 섹션(요약 문장 표시), 공유(HTML/텍스트),
-제목 시간 자동 인식·자동 분류·충돌 경고를 지원한다.
+제목 시간 자동 인식·충돌 경고를 지원한다.
 새 일정 알람 기본값은 시작 정시이며, 반복·알람 기본값은
 설정(옵션)에서 바꿀 수 있다.
 """
@@ -52,17 +52,14 @@ from PyQt6.QtWidgets import (
 from db import IMAGE_EXTENSIONS, Alarm, Attachment, Event, Store, event_to_dict
 from share import build_share_html, build_share_text
 from smart import (
-    CATEGORY_COLORS,
-    DEFAULT_CATEGORY_RULES,
     DEFAULT_MEETING_KEYWORDS,
     MEETING_OFFSETS,
-    classify,
     default_start_time,
     detect_title_time,
     find_conflicts,
     has_keyword,
 )
-from textutil import find_urls
+from textutil import find_urls, title_from_memo
 from theme import current as current_theme
 from time_picker import TimePicker
 
@@ -77,8 +74,6 @@ EVENT_COLORS = [
     ("회색", "#e5e7eb"),
     ("빨강", "#fecaca"),
 ]
-
-CATEGORIES = ["", "업무", "가족", "개인", "운동", "건강", "공부", "기념일", "기타"]
 
 # 반복 프리셋 (라벨, 키) — 매일 기본
 REPEAT_PRESETS = [
@@ -143,7 +138,7 @@ class EventDialog(QDialog):
     removed_attachment_ids 에 결과가 담긴다. DB 반영은 main이 한다.
     settings(QSettings)가 있으면 옵션(자동 인식 등)을 따른다.
     prefill: 자연어 등록 등에서 미리 채울 값 dict
-             (title, start_time, end_time, all_day, category)
+             (memo, title, start_time, end_time, all_day)
     """
 
     def __init__(self, store: Store, day: date,
@@ -162,7 +157,6 @@ class EventDialog(QDialog):
         self._programmatic = False
         self._start_touched = False
         self._alarm_touched = False
-        self._category_auto = True
         self._color_touched = False
 
         self.setWindowTitle("일정 수정" if event else "일정 추가")
@@ -179,33 +173,27 @@ class EventDialog(QDialog):
 
         chosen = event.date if event else day
         layout = QVBoxLayout(self)
+
+        # 화면 순서: 메모 → 시간(날짜·종일 포함) → 색상 → 반복·알람 → 첨부파일
+        # 제목 입력칸은 없고, 메모 첫 줄(앞부분)이 달력에 제목으로 표시된다.
+        memo_form = QFormLayout()
+        initial_memo = (event.memo if event else
+                        (self.prefill.get("memo")
+                         or self.prefill.get("title", "")))
+        self.memo_edit = QTextEdit(initial_memo)
+        self.memo_edit.setPlaceholderText(
+            "일정 내용을 적으세요. 첫 줄이 달력에 제목으로 표시됩니다.\n"
+            "(예: 09시 30분 회의 — 첫 줄의 시간이 자동 인식돼요)\n"
+            "캡처 이미지는 Ctrl+V, 파일은 이 창에 드래그, "
+            "링크는 Ctrl+클릭으로 열 수 있어요.")
+        self.memo_edit.setMinimumHeight(100)
+        memo_form.addRow("메모", self.memo_edit)
+        self._url_highlighter = UrlHighlighter(self.memo_edit.document())
+        self.memo_edit.viewport().installEventFilter(self)
+        layout.addLayout(memo_form)
+
+        # -- 시간(날짜·종일·시작~종료)과 색상 --------------------------------
         form = QFormLayout()
-
-        self.title_edit = QLineEdit(
-            event.title if event else self.prefill.get("title", ""))
-        self.title_edit.setPlaceholderText(
-            "일정 제목 (예: 09시 30분 회의 — 시간이 자동 인식돼요)")
-        self.title_edit.editingFinished.connect(self._apply_title_smart)
-        form.addRow("제목", self.title_edit)
-
-        cat_row = QHBoxLayout()
-        self.category_combo = QComboBox()
-        self.category_combo.setEditable(True)
-        for cat in CATEGORIES:
-            self.category_combo.addItem(cat if cat else "(분류 없음)")
-        initial_cat = (event.category if event
-                       else self.prefill.get("category", ""))
-        self._set_category(initial_cat, auto=False)
-        self.category_combo.currentTextChanged.connect(
-            lambda _t: setattr(self, "_category_auto", False)
-            if not self._programmatic else None)
-        cat_row.addWidget(self.category_combo, stretch=1)
-        self.location_edit = QLineEdit(
-            event.location if event else self.prefill.get("location", ""))
-        self.location_edit.setPlaceholderText("장소 (선택)")
-        cat_row.addWidget(self.location_edit, stretch=1)
-        form.addRow("분류 / 장소", cat_row)
-
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat("yyyy-MM-dd (ddd)")
@@ -218,7 +206,7 @@ class EventDialog(QDialog):
             else bool(self.prefill.get("all_day")))
         form.addRow("", self.all_day_check)
 
-        # 시간 기본값: 현재 +10분, 종료는 시작 +1시간
+        # 시간 기본값: 현재 +10분, 종료는 시작 시간과 같음
         default_start = default_start_time()
         if event and event.start_time:
             start_value = event.start_time
@@ -231,9 +219,8 @@ class EventDialog(QDialog):
         elif self.prefill.get("end_time"):
             end_value = self.prefill["end_time"]
         else:
-            end_dt = datetime.combine(chosen, start_value) + timedelta(
-                hours=1)
-            end_value = end_dt.time()
+            # 시작 시간만 정하면 종료 시간도 시작 시간과 같게 둔다.
+            end_value = start_value
 
         time_row = QHBoxLayout()
         self.start_picker = TimePicker(start_value)
@@ -257,20 +244,10 @@ class EventDialog(QDialog):
             lambda _i: setattr(self, "_color_touched", True)
             if not self._programmatic else None)
         form.addRow("색상", self.color_combo)
-
         layout.addLayout(form)
-        layout.addWidget(self._build_repeat_alarm_group(chosen))
 
-        memo_form = QFormLayout()
-        self.memo_edit = QTextEdit(event.memo if event else "")
-        self.memo_edit.setPlaceholderText(
-            "자세한 내용을 적으세요. 캡처 이미지는 Ctrl+V, "
-            "파일은 이 창에 드래그, 링크는 Ctrl+클릭으로 열 수 있어요.")
-        self.memo_edit.setMinimumHeight(100)
-        memo_form.addRow("메모", self.memo_edit)
-        self._url_highlighter = UrlHighlighter(self.memo_edit.document())
-        self.memo_edit.viewport().installEventFilter(self)
-        layout.addLayout(memo_form)
+        # -- 반복·알람 ------------------------------------------------------
+        layout.addWidget(self._build_repeat_alarm_group(chosen))
 
         # -- 첨부파일 ------------------------------------------------------
         layout.addWidget(QLabel(
@@ -324,9 +301,8 @@ class EventDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self.title_edit.setFocus()
         self.memo_edit.installEventFilter(self)
-        self.title_edit.installEventFilter(self)
+        self.memo_edit.setFocus()
 
     # -- 옵션 ---------------------------------------------------------------
 
@@ -876,21 +852,6 @@ class EventDialog(QDialog):
 
     # -- 제목 스마트 인식 -------------------------------------------------------
 
-    def _set_category(self, category: str, auto: bool = True) -> None:
-        self._programmatic = True
-        text = category if category else "(분류 없음)"
-        index = self.category_combo.findText(text)
-        if index >= 0:
-            self.category_combo.setCurrentIndex(index)
-        else:
-            self.category_combo.setEditText(category)
-        self._programmatic = False
-        self._category_auto = auto
-
-    def _category_value(self) -> str:
-        text = self.category_combo.currentText().strip()
-        return "" if text == "(분류 없음)" else text
-
     def _set_color(self, hex_value: str) -> None:
         for i in range(self.color_combo.count()):
             if self.color_combo.itemData(i) == hex_value:
@@ -899,22 +860,24 @@ class EventDialog(QDialog):
                 self._programmatic = False
                 return
 
-    def _on_start_changed(self, _qtime) -> None:
+    def _on_start_changed(self, qtime) -> None:
         if not self._programmatic:
             self._start_touched = True
+        # 시작 시간을 정하거나 바꾸면 끝나는 시간도 시작 시간과 같게 맞춘다.
+        # 사용자가 나중에 끝나는 시간을 따로 고치면 그 값은 그대로 둔다
+        # (시작 시간을 다시 바꾸면 다시 같게 맞춘다).
+        if not self.all_day_check.isChecked() \
+                and self.end_picker.time() != qtime:
+            was_programmatic = self._programmatic
+            self._programmatic = True
+            self.end_picker.set_time(qtime)
+            self._programmatic = was_programmatic
 
     def _apply_title_smart(self) -> None:
-        title = self.title_edit.text().strip()
+        # 제목 입력칸이 없으므로 메모 첫 줄을 제목 삼아 시간·키워드를 인식한다.
+        title = title_from_memo(self.memo_edit.toPlainText())
         if not title:
             return
-        # 자동 분류 + 색상
-        if self._opt("opt_auto_classify", True) and self._category_auto:
-            rules = self._category_rules()
-            category = classify(title, rules)
-            if category:
-                self._set_category(category, auto=True)
-                if not self._color_touched:
-                    self._set_color(CATEGORY_COLORS.get(category, ""))
         # 제목 속 시간 -> 일정 시간·알람 자동 설정
         if self._opt("opt_title_time", True):
             detected = detect_title_time(title)
@@ -922,9 +885,7 @@ class EventDialog(QDialog):
                 if not self._start_touched and not self.all_day_check.isChecked():
                     self._programmatic = True
                     self.start_picker.set_time(detected)
-                    end_dt = datetime.combine(
-                        date.today(), detected) + timedelta(hours=1)
-                    self.end_picker.set_time(end_dt.time())
+                    self.end_picker.set_time(detected)
                     self._programmatic = False
                 if not self._alarm_touched:
                     # 알람은 일정 시작 기준(기본 정시)으로 맞춘다.
@@ -943,18 +904,6 @@ class EventDialog(QDialog):
                 for minutes, check in self.offset_checks.items():
                     check.setChecked(minutes in MEETING_OFFSETS)
                 self._sync_alarm_enabled()
-
-    def _category_rules(self) -> dict:
-        raw = self._opt("category_rules", "")
-        if raw:
-            try:
-                import json
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict) and parsed:
-                    return parsed
-            except (ValueError, TypeError):
-                pass
-        return DEFAULT_CATEGORY_RULES
 
     def _meeting_keywords(self) -> list[str]:
         raw = self._opt("meeting_keywords", "")
@@ -1070,6 +1019,8 @@ class EventDialog(QDialog):
                            self.attachment_list.viewport()):
                 event.ignore()
                 return True
+        if watched is self.memo_edit and event.type() == QEvent.Type.FocusOut:
+            self._apply_title_smart()
         if event.type() == QEvent.Type.KeyPress and event.matches(
                 QKeySequence.StandardKey.Paste):
             if self._try_paste_image():
@@ -1181,9 +1132,10 @@ class EventDialog(QDialog):
     # -- 공유 -----------------------------------------------------------------
 
     def _current_event_dict(self) -> Optional[dict]:
-        title = self.title_edit.text().strip()
-        if not title:
-            QMessageBox.warning(self, "제목 없음", "일정 제목을 입력하세요.")
+        memo = self.memo_edit.toPlainText().strip()
+        title = title_from_memo(memo)
+        if not memo or not title:
+            QMessageBox.warning(self, "내용 없음", "메모를 입력하세요.")
             return None
         day = self._chosen_date()
         all_day = self.all_day_check.isChecked()
@@ -1193,10 +1145,8 @@ class EventDialog(QDialog):
             start_time=None if all_day else self.start_picker.time_value(),
             end_time=None if all_day else self.end_picker.time_value(),
             all_day=all_day,
-            memo=self.memo_edit.toPlainText().strip(),
+            memo=memo,
             color=self.color_combo.currentData() or "",
-            category=self._category_value(),
-            location=self.location_edit.text().strip(),
             repeat_rule=self._build_rule(),
         )
         return event_to_dict(ev)
@@ -1269,15 +1219,17 @@ class EventDialog(QDialog):
         self.end_picker.setEnabled(not all_day)
 
     def _on_save(self) -> None:
-        title = self.title_edit.text().strip()
-        if not title:
-            QMessageBox.warning(self, "제목 없음", "일정 제목을 입력하세요.")
-            self.title_edit.setFocus()
+        memo = self.memo_edit.toPlainText().strip()
+        if not memo:
+            QMessageBox.warning(self, "내용 없음", "메모를 입력하세요.")
+            self.memo_edit.setFocus()
             return
 
-        # 제목 입력 후 포커스 이동 없이 바로 저장해도
-        # 시간·키워드 자동 인식이 적용되게 한다.
+        # 메모를 쓰고 포커스 이동 없이 바로 저장해도
+        # 첫 줄 시간·키워드 자동 인식이 적용되게 한다.
         self._apply_title_smart()
+        memo = self.memo_edit.toPlainText().strip()
+        title = title_from_memo(memo)
 
         day = self._chosen_date()
         all_day = self.all_day_check.isChecked()
@@ -1325,12 +1277,10 @@ class EventDialog(QDialog):
             start_time=start,
             end_time=end,
             all_day=all_day,
-            memo=self.memo_edit.toPlainText().strip(),
+            memo=memo,
             color=self.color_combo.currentData() or "",
             repeat_type="none",
             repeat_until=None,
-            category=self._category_value(),
-            location=self.location_edit.text().strip(),
             repeat_rule=rule,
         )
         self.result_alarms = alarms

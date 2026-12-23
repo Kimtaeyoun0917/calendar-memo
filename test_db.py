@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from db import (Alarm, Event, Store, alarm_due_on, due_occurrence,
-                next_occurrence, occurs_on)
+                event_from_dict, event_to_dict, next_occurrence, occurs_on)
 
 PASS = 0
 
@@ -263,6 +263,101 @@ def test_recurrence():
         store.close()
 
 
+def test_delete_occurrence():
+    print("[반복 일정 삭제: 이 일정만 / 이후 모두 / 전체]")
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp))
+        ev = Event(None, "매일 약", date(2026, 12, 16),
+                   repeat_rule={"freq": "daily", "interval": 1,
+                                "end_type": "never"})
+        store.add_event(ev)
+        check("시작일 발생",
+              occurs_on(store.get_event(ev.id), date(2026, 12, 16)))
+
+        # 1) 이 일정만 삭제 (건너뛰기)
+        store.delete_occurrence(ev.id, date(2026, 12, 18), "one")
+        reloaded = store.get_event(ev.id)
+        check("이 일정만 삭제: 그 날짜만 빠짐",
+              not occurs_on(reloaded, date(2026, 12, 18))
+              and occurs_on(reloaded, date(2026, 12, 17))
+              and occurs_on(reloaded, date(2026, 12, 19)))
+        check("이 일정만 삭제: 건너뛴 날짜 기록",
+              reloaded.excluded_dates == ["2026-12-18"])
+        check("이 일정만 삭제: 휴지통 아님", reloaded.deleted_at is None)
+        check("이 일정만 삭제: 월 조회에서도 빠짐",
+              not any(e.id == ev.id for e in
+                      store.events_on(date(2026, 12, 18))))
+        check("이 일정만 삭제: 다음 날은 그대로",
+              any(e.id == ev.id for e in
+                  store.events_on(date(2026, 12, 19))))
+
+        # 2) 이 일정 이후 모두 삭제
+        store.delete_occurrence(ev.id, date(2026, 12, 20), "following")
+        reloaded = store.get_event(ev.id)
+        check("이후 모두 삭제: 그 전날까지 유지",
+              occurs_on(reloaded, date(2026, 12, 19))
+              and not occurs_on(reloaded, date(2026, 12, 20))
+              and not occurs_on(reloaded, date(2027, 1, 10)))
+        check("이후 모두 삭제: 종료 조건이 날짜까지로 바뀜",
+              reloaded.repeat_rule.get("end_type") == "until"
+              and reloaded.repeat_rule.get("until") == "2026-12-19")
+
+        # 3) 횟수(count) 규칙: 남는 횟수로 다시 계산
+        ev2 = Event(None, "3일마다 5회", date(2026, 12, 16),
+                    repeat_rule={"freq": "daily", "interval": 3,
+                                 "end_type": "count", "count": 5})
+        store.add_event(ev2)
+        # 발생일: 12/16, 19, 22, 25, 28
+        store.delete_occurrence(ev2.id, date(2026, 12, 22), "following")
+        r2 = store.get_event(ev2.id)
+        check("count 규칙: 남는 횟수 2회로 조정",
+              r2.repeat_rule.get("count") == 2)
+        check("count 규칙: 12/19 유지, 12/22부터 없음",
+              occurs_on(r2, date(2026, 12, 19))
+              and not occurs_on(r2, date(2026, 12, 22))
+              and not occurs_on(r2, date(2026, 12, 28)))
+
+        # 4) 첫 회차부터 '이후 모두 삭제' -> 전체 삭제
+        ev3 = Event(None, "첫 회차부터", date(2026, 12, 16),
+                    repeat_type="weekly")
+        store.add_event(ev3)
+        store.delete_occurrence(ev3.id, date(2026, 12, 16), "following")
+        check("첫 회차부터 이후 삭제 -> 전체 휴지통",
+              store.get_event(ev3.id).deleted_at is not None)
+
+        # 5) 구버전 repeat_type 반복
+        ev4 = Event(None, "옛 반복", date(2026, 12, 16),
+                    repeat_type="weekly")
+        store.add_event(ev4)
+        store.delete_occurrence(ev4.id, date(2026, 12, 23), "one")
+        r4 = store.get_event(ev4.id)
+        check("구버전 반복: 한 회차 건너뛰기",
+              not occurs_on(r4, date(2026, 12, 23))
+              and occurs_on(r4, date(2026, 12, 30)))
+        store.delete_occurrence(ev4.id, date(2027, 1, 6), "following")
+        r4 = store.get_event(ev4.id)
+        check("구버전 반복: 이후 모두 삭제",
+              not occurs_on(r4, date(2027, 1, 6))
+              and r4.repeat_until == date(2027, 1, 5))
+
+        # 6) 관련 일정 모두 삭제 -> 휴지통
+        ev5 = Event(None, "전체 삭제", date(2026, 12, 16),
+                    repeat_type="weekly")
+        store.add_event(ev5)
+        store.delete_occurrence(ev5.id, date(2026, 12, 23), "all")
+        check("관련 일정 모두 삭제 -> 휴지통",
+              store.get_event(ev5.id).deleted_at is not None)
+
+        # 7) 직렬화(백업·공유 호환) 왕복
+        d = event_to_dict(store.get_event(ev.id))
+        check("excluded_dates 직렬화 포함",
+              d.get("excluded_dates") == ["2026-12-18"])
+        roundtrip = event_from_dict(d)
+        check("excluded_dates 직렬화 왕복",
+              roundtrip.excluded_dates == ["2026-12-18"])
+        store.close()
+
+
 def test_trash_search_backup():
     print("[휴지통/검색/백업]")
     import zipfile
@@ -323,6 +418,16 @@ def test_holidays_and_links():
     check("HTML 이스케이프", "&lt;b&gt;" in html)
     check("링크 태그 생성", '<a href="https://example.com">' in html)
     check("줄바꿈 변환", "<br>" in html)
+
+    from textutil import title_from_memo
+    check("메모 첫 줄이 제목",
+          title_from_memo("첫 줄 제목\n둘째 줄 본문") == "첫 줄 제목")
+    check("빈 줄은 건너뛴 제목",
+          title_from_memo("\n  \n둘째 줄") == "둘째 줄")
+    long_title = title_from_memo("가" * 100)
+    check("긴 메모는 앞부분만 잘라 제목으로",
+          long_title.endswith("…") and len(long_title) == 81)
+    check("빈 메모는 빈 제목", title_from_memo("   \n ") == "")
 
 
 def test_holiday_updates():
@@ -685,6 +790,7 @@ if __name__ == "__main__":
     test_due_occurrence()
     test_store()
     test_recurrence()
+    test_delete_occurrence()
     test_trash_search_backup()
     test_holidays_and_links()
     test_holiday_updates()

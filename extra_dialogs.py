@@ -330,18 +330,6 @@ class SettingsDialog(QDialog):
         form.addRow("키워드", self.meeting_keywords_edit)
         form.addRow("", _hint("쉼표로 구분해 입력하세요."))
 
-        self.classify_check = self._check(
-            "제목으로 일정 자동 분류 (업무/가족/개인/운동 등)",
-            "opt_auto_classify", True)
-        form.addRow("", self.classify_check)
-        self.category_rules_edit = QPlainTextEdit(
-            self.settings.value("category_rules", "", type=str))
-        self.category_rules_edit.setPlaceholderText(
-            '비우면 기본 규칙. JSON 형식 예: '
-            '{"업무": ["회의", "보고"], "운동": ["수영"]}')
-        self.category_rules_edit.setMaximumHeight(80)
-        form.addRow("분류 규칙", self.category_rules_edit)
-
         self.conflict_check = self._check(
             "같은 시간대 일정이 있으면 저장 시 경고",
             "opt_conflict_warn", True)
@@ -476,7 +464,7 @@ class SettingsDialog(QDialog):
                       self.show_count_check, self.weather_check,
                       self.natural_check, self.alarm_default_check,
                       self.title_time_check, self.meeting_check,
-                      self.classify_check, self.conflict_check):
+                      self.conflict_check):
             s.setValue(check.property("settings_key"), check.isChecked())
         s.setValue("weather_city",
                    self.weather_city_edit.text().strip() or "대전")
@@ -494,8 +482,6 @@ class SettingsDialog(QDialog):
                    self.alarm_toast_spin.value())
         s.setValue("meeting_keywords",
                    self.meeting_keywords_edit.text().strip())
-        s.setValue("category_rules",
-                   self.category_rules_edit.toPlainText().strip())
         s.setValue("data_dir", self.data_dir_edit.text().strip())
         self.accept()
 
@@ -707,11 +693,6 @@ class EventDetailDialog(QDialog):
             when += " · ⏰ 알람 켜짐"
         self.when_label = QLabel(when)
         layout.addWidget(self.when_label)
-
-        meta = " · ".join(p for p in (event.category, event.location)
-                          if p)
-        if meta:
-            layout.addWidget(QLabel(meta))
 
         if event.memo:
             memo = QLabel(linkify_html(event.memo))
