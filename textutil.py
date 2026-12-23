@@ -46,3 +46,22 @@ def linkify_html(text: str) -> str:
         pos = end
     parts.append(html.escape(text[pos:]))
     return "".join(parts).replace("\n", "<br>")
+
+
+def title_from_memo(memo: str, limit: int = 80) -> str:
+    """메모 내용의 첫 줄(앞부분)을 일정 제목으로 쓴다.
+
+    제목 입력칸이 없어졌으므로 달력·알람·공유 등에서 일정을
+    보여 줄 이름이 필요할 때 메모의 첫 비어 있지 않은 줄을 쓴다.
+    공백은 한 칸으로 정리하고, limit자를 넘으면 ‘…’를 붙여 줄인다.
+    """
+    if not memo:
+        return ""
+    for raw_line in str(memo).splitlines():
+        line = " ".join(raw_line.split())
+        if not line:
+            continue
+        if len(line) > limit:
+            return line[:limit].rstrip() + "…"
+        return line
+    return ""

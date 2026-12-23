@@ -27,3 +27,7 @@ CalendarMemo-backup*.zip
 *.db-wal
 *.db-shm
 weather_cache.json
+
+# 빌드 산출물
+dist_portable/
+release/

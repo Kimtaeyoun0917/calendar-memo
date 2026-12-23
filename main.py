@@ -80,7 +80,7 @@ from crashlog import (
 )
 from db import Alarm, Event, Store, default_data_dir, \
     event_from_dict, \
-    event_to_dict, is_repeating, next_occurrence
+    event_to_dict, is_repeating, next_occurrence, occurs_on
 from event_dialog import EventDialog
 from extra_dialogs import (
     EventDetailDialog,
@@ -1102,8 +1102,7 @@ class MainWindow(QMainWindow):
         card.title_label = title_label
         texts.addWidget(title_label)
 
-        sub_parts = [p for p in (range_text, ev.location, ev.category)
-                     if p]
+        sub_parts = [p for p in (range_text,) if p]
         if sub_parts:
             sub = QLabel(" · ".join(sub_parts))
             sub.setStyleSheet(
@@ -1187,11 +1186,8 @@ class MainWindow(QMainWindow):
         self._open_event_dialog(dialog)
 
     def _add_event_at_hour(self, day: date, start: time) -> None:
-        from datetime import timedelta
-        end = (datetime.combine(day, start)
-               + timedelta(hours=1)).time()
-        self._add_event(day, prefill={"start_time": start,
-                                      "end_time": end})
+        # 시작 시간만 채우고, 종료 시간은 시작 시간과 같게 자동으로 맞춘다.
+        self._add_event(day, prefill={"start_time": start})
 
     def _natural_add(self) -> None:
         text = self.natural_edit.text().strip()
@@ -1225,11 +1221,21 @@ class MainWindow(QMainWindow):
                              parent=self, settings=self.settings)
         self._open_event_dialog(dialog)
 
-    def _delete_selected(self) -> None:
+    def _delete_selected(self, occurrence=None) -> None:
         event_id = self._selected_event_id()
         if event_id is None:
             return
         event = self.store.get_event(event_id)
+        if event is None or event.deleted_at is not None:
+            return
+        occ = occurrence or self.calendar.selected
+        if is_repeating(event) and occurs_on(event, occ):
+            scope = self._ask_repeat_delete(event, occ)
+            if scope is None:
+                return
+            self.store.delete_occurrence(event_id, occ, scope)
+            self.refresh()
+            return
         answer = QMessageBox.question(
             self, "일정 삭제",
             f"'{event.title}' 일정을 휴지통으로 이동할까요?\n"
@@ -1237,6 +1243,41 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.StandardButton.Yes:
             self.store.delete_event(event_id)
             self.refresh()
+
+    def _ask_repeat_delete(self, event, occurrence):
+        """반복 일정 삭제 범위 묻기.
+
+        반환값: "one" | "following" | "all" | None(취소)
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("반복 일정 삭제")
+        box.setText(
+            f"'{event.title}'은(는) 반복 일정입니다.\n"
+            f"{occurrence.month}월 {occurrence.day}일 회차를 삭제합니다.")
+        box.setInformativeText(
+            "· 이 일정만 삭제: 선택한 날짜의 이 회차만 지우고 "
+            "나머지 반복은 그대로 둡니다.\n"
+            "· 이 일정 이후 모두 삭제: 선택한 날짜 회차부터 그 이후 "
+            "반복을 모두 지웁니다.\n"
+            "· 관련된 일정 모두 삭제: 반복 전체를 휴지통으로 보냅니다.")
+        one_btn = box.addButton(
+            "이 일정만 삭제", QMessageBox.ButtonRole.ActionRole)
+        following_btn = box.addButton(
+            "이 일정 이후 모두 삭제", QMessageBox.ButtonRole.ActionRole)
+        all_btn = box.addButton(
+            "관련된 일정 모두 삭제", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(one_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is one_btn:
+            return "one"
+        if clicked is following_btn:
+            return "following"
+        if clicked is all_btn:
+            return "all"
+        return None
 
     def _selected_event_id(self):
         return self._selected_event_id_value
@@ -1273,7 +1314,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         actions["delete"] = menu.addAction("삭제 (휴지통으로)")
         actions["delete"].triggered.connect(
-            lambda: self._delete_event_by_id(event_id))
+            lambda: self._delete_event_by_id(event_id, occurrence))
         return menu, actions
 
     def _event_context_menu(self, event_id: int, global_pos,
@@ -1331,11 +1372,11 @@ class MainWindow(QMainWindow):
         elif dialog.action == "share":
             self._share_event_html(event_id)
         elif dialog.action == "delete":
-            self._delete_event_by_id(event_id)
+            self._delete_event_by_id(event_id, occurrence)
 
-    def _delete_event_by_id(self, event_id: int) -> None:
+    def _delete_event_by_id(self, event_id: int, occurrence=None) -> None:
         self._selected_event_id_value = event_id
-        self._delete_selected()
+        self._delete_selected(occurrence)
 
     def _copy_event(self, event: Event, target_date,
                     target_time=None, keep_repeat: bool = False) -> int:
@@ -1757,8 +1798,6 @@ class MainWindow(QMainWindow):
                 f"제목: {event.title}",
                 f"날짜: {event.date.isoformat()} {time_label}",
             ]
-            if event.location:
-                summary.append(f"장소: {event.location}")
             if attachments:
                 names = ", ".join(
                     str(a.get("filename") or "첨부파일")
@@ -2723,7 +2762,128 @@ def _claim_single_instance(minimized: bool, import_path: str | None = None):
         return QLocalServer()
 
 
+SELF_TEST_ARG = "--self-test"
+
+
+def _self_test_out_path(argv: list[str]) -> str | None:
+    for i, arg in enumerate(argv):
+        if arg.startswith("--self-test-out="):
+            return arg.split("=", 1)[1]
+        if arg == "--self-test-out" and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def _run_self_test(argv: list[str]) -> int:
+    """빌드된 실행 파일 검증용 내장 자가 진단 (--self-test).
+
+    임시 데이터 폴더와 임시 설정을 써서 사용자 데이터를 건드리지 않고
+    저장소·시간 입력·일정 창·메인 창이 정상 동작하는지 확인한 뒤
+    결과 JSON을 --self-test-out 파일에 쓴다.
+    """
+    import json
+    import tempfile
+    import traceback
+
+    out_path = _self_test_out_path(argv)
+    checks: list[str] = []
+    error: Optional[str] = None
+    tmp_dir = None
+    try:
+        tmp_dir = tempfile.TemporaryDirectory(prefix="CalendarMemoSelfTest-")
+        base = Path(tmp_dir.name)
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        QSettings.setPath(QSettings.Format.IniFormat,
+                          QSettings.Scope.UserScope, str(base / "config"))
+        app = SafeApplication([argv[0] if argv else "CalendarMemo"])
+        app.setApplicationName("CalendarMemoSelfTest")
+        app.setOrganizationName("CalendarMemoSelfTest")
+        app.setQuitOnLastWindowClosed(False)
+
+        store = Store(base / "data")
+        ev_id = store.add_event(Event(
+            None, "자가 진단", date(2026, 1, 5),
+            start_time=time(9, 0), end_time=time(9, 0),
+            repeat_rule={"freq": "daily", "interval": 1,
+                         "end_type": "never"}))
+        if store.get_event(ev_id) is None:
+            raise RuntimeError("일정 저장 실패")
+        checks.append("store")
+
+        store.delete_occurrence(ev_id, date(2026, 1, 6), "one")
+        if occurs_on(store.get_event(ev_id), date(2026, 1, 6)):
+            raise RuntimeError("반복 한 회차 삭제 실패")
+        store.delete_occurrence(ev_id, date(2026, 1, 8), "following")
+        if occurs_on(store.get_event(ev_id), date(2026, 1, 8)):
+            raise RuntimeError("반복 이후 삭제 실패")
+        checks.append("repeat-delete")
+
+        from time_picker import TimePicker, parse_time_text
+        if parse_time_text("1430") != time(14, 30):
+            raise RuntimeError("시간 문자열 파싱 실패")
+        picker = TimePicker(time(9, 0))
+        picker.edit.setText("1430")
+        if picker.time_value() != time(14, 30):
+            raise RuntimeError("시간 직접 입력 실패")
+        checks.append("time-picker")
+
+        from event_dialog import EventDialog
+        dlg = EventDialog(store, date(2026, 1, 5))
+        if hasattr(dlg, "title_edit") or hasattr(dlg, "category_combo") \
+                or hasattr(dlg, "location_edit"):
+            raise RuntimeError("삭제한 입력칸이 남아 있음")
+        if dlg.end_picker.time_value() != dlg.start_picker.time_value():
+            raise RuntimeError("기본 종료 시간이 시작 시간과 다름")
+        dlg.start_picker.edit.setText("1130")
+        if dlg.end_picker.time_value() != time(11, 30):
+            raise RuntimeError("시작 시간 변경 시 종료 시간 동기화 실패")
+        dlg.memo_edit.setPlainText("자가 진단 일정\n본문")
+        dlg._on_save()
+        if dlg.result_event is None \
+                or dlg.result_event.title != "자가 진단 일정":
+            raise RuntimeError("메모 첫 줄 제목 생성 실패")
+        checks.append("event-dialog")
+        dlg.close()
+        picker.close()
+
+        window = MainWindow(store)
+        window.weather_timer.stop()
+        window.holiday_timer.stop()
+        window.scheduler.timer.stop()
+        window.show()
+        app.processEvents()
+        if not window.isVisible():
+            raise RuntimeError("메인 창 표시 실패")
+        checks.append("main-window")
+        window.mini.allow_close = True
+        window._force_quit = True
+        window.close()
+        app.processEvents()
+        store.close()
+    except BaseException as exc:  # noqa: BLE001 - 결과 파일에 기록한다
+        error = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+    finally:
+        try:
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
+        except Exception:
+            pass
+    payload = {"ok": error is None, "checks": checks, "error": error}
+    if out_path:
+        try:
+            Path(out_path).write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        print(json.dumps(payload, ensure_ascii=False))
+    return 0 if error is None else 1
+
+
 def main() -> int:
+    if SELF_TEST_ARG in sys.argv[1:]:
+        return _run_self_test(sys.argv[1:])
     minimized = MINIMIZED_ARG in sys.argv[1:]
     import_path = _share_path_from_args(sys.argv[1:])
     # 데이터 폴더를 알기 전 시작 오류도 기본 폴더 crash.log에 남긴다.

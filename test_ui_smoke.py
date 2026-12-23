@@ -136,9 +136,11 @@ def main():
         def _exec(self):
             self.show()
             app.processEvents()
-            if title:
-                self.title_edit.setText(title)
-            if memo:
+            if title and memo:
+                self.memo_edit.setPlainText(f"{title}\n{memo}")
+            elif title:
+                self.memo_edit.setPlainText(title)
+            elif memo:
                 self.memo_edit.setPlainText(memo)
             captured["dialog"] = self
             self._on_save()
@@ -186,7 +188,7 @@ def main():
         Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
     check("드롭 처리 성공", dlg._handle_drop(drop) is True)
     check("대기 첨부 등록", len(dlg.pending_attachments) == 1)
-    dlg.title_edit.setText("첨부 있는 일정")
+    dlg.memo_edit.setPlainText("첨부 있는 일정")
     dlg._on_save()
     check("첨부 일정 저장 결과", dlg.result_event is not None)
     win._apply_dialog(dlg)
@@ -270,6 +272,76 @@ def main():
     app.processEvents()
     check("시·분 버튼 선택 적용", picker.time_value() == time(14, 30))
 
+    print("[시간 직접 입력·시작=종료 동기화·분류/장소 제거]")
+    from time_picker import parse_time_text
+    check("파싱: 09:30", parse_time_text("09:30") == time(9, 30))
+    check("파싱: 1430", parse_time_text("1430") == time(14, 30))
+    check("파싱: 930", parse_time_text("930") == time(9, 30))
+    check("파싱: 14:30", parse_time_text("14:30") == time(14, 30))
+    check("파싱: 14시 30분", parse_time_text("14시 30분") == time(14, 30))
+    check("파싱: 오후 2시 30분", parse_time_text("오후 2시 30분") == time(14, 30))
+    check("파싱: 25:99는 거부", parse_time_text("25:99") is None)
+
+    picker.edit.setText("1430")
+    app.processEvents()
+    check("타이핑 1430 → 14:30", picker.time_value() == time(14, 30))
+    picker.edit.setText("9:05")
+    picker.edit.editingFinished.emit()
+    check("타이핑 9:05 → 09:05로 정리",
+          picker.time_value() == time(9, 5)
+          and picker.edit.text() == "09:05")
+    picker.edit.setText("25:99")
+    picker.edit.editingFinished.emit()
+    check("잘못 적으면 마지막 유효 시간으로 복원",
+          picker.time_value() == time(9, 5)
+          and picker.edit.text() == "09:05")
+    picker.close()
+
+    tdlg = EventDialog(store, today, parent=win, settings=win.settings)
+    tdlg.show()
+    tdlg.activateWindow()
+    app.processEvents()
+    from PyQt6.QtCore import QPoint
+    check("제목 입력칸 없음", not hasattr(tdlg, "title_edit"))
+    check("분류·장소 입력칸 없음",
+          not hasattr(tdlg, "category_combo")
+          and not hasattr(tdlg, "location_edit"))
+    check("메모에 첫 포커스",
+          tdlg.focusWidget() is tdlg.memo_edit
+          or tdlg.memo_edit.hasFocus())
+    _y = lambda w: w.mapTo(tdlg, QPoint(0, 0)).y()
+    check("입력 순서: 메모 → 시간 → 색상 → 반복·알람 → 첨부파일",
+          _y(tdlg.memo_edit) < _y(tdlg.date_edit) < _y(tdlg.color_combo)
+          < _y(tdlg.alarm_check) < _y(tdlg.attachment_list))
+    check("새 일정 종료 시간 = 시작 시간",
+          tdlg.start_picker.time_value() == tdlg.end_picker.time_value())
+    tdlg.start_picker.edit.setText("1130")
+    check("시작 시간 입력 → 종료 시간 같게",
+          tdlg.end_picker.time_value() == time(11, 30))
+    tdlg.end_picker.edit.setText("1400")
+    tdlg.end_picker.edit.editingFinished.emit()
+    tdlg.start_picker.edit.setText("1000")
+    check("시작을 다시 바꾸면 종료도 따라감",
+          tdlg.end_picker.time_value() == time(10, 0))
+    tdlg.end_picker.edit.setText("1200")
+    tdlg.end_picker.edit.editingFinished.emit()
+    check("끝나는 시간만 따로 바꾸면 그 값 유지",
+          tdlg.start_picker.time_value() == time(10, 0)
+          and tdlg.end_picker.time_value() == time(12, 0))
+    tdlg.memo_edit.setPlainText("시간 동기화 검사\n둘째 줄은 제목에 안 들어감")
+    tdlg._on_save()
+    check("저장 결과에 분류·장소 없음(빈값)",
+          tdlg.result_event is not None
+          and tdlg.result_event.start_time == time(10, 0)
+          and tdlg.result_event.end_time == time(12, 0)
+          and tdlg.result_event.category == ""
+          and tdlg.result_event.location == "")
+    check("메모 첫 줄이 제목으로 저장",
+          tdlg.result_event is not None
+          and tdlg.result_event.title == "시간 동기화 검사"
+          and tdlg.result_event.memo.startswith("시간 동기화 검사"))
+    tdlg.close()
+
     print("[보기 전환·이동]")
     for mode in ("week", "day", "month"):
         find_button(win, {"month": "월간", "week": "주간",
@@ -343,8 +415,13 @@ def main():
         (c for c in win.event_cards if c.event_id == meeting.id), None)
     check("일정 카드에 회의 표시", target_card is not None)
     win._select_card(meeting.id)
-    win._delete_selected()
-    app.processEvents()
+    # 기본 반복(매일)이면 삭제 범위를 묻는다 → 전체 삭제로 휴지통 이동
+    win._ask_repeat_delete = lambda *a: "all"
+    try:
+        win._delete_selected()
+        app.processEvents()
+    finally:
+        del win._ask_repeat_delete
     check("삭제하면 휴지통으로",
           store.get_event(meeting.id).deleted_at is not None)
 
@@ -368,6 +445,50 @@ def main():
         TrashDialog.exec = orig_trash_exec
     check("휴지통에서 복원됨",
           store.get_event(meeting.id).deleted_at is None)
+
+    print("[반복 일정 삭제 옵션]")
+    rep_id = store.add_event(Event(
+        None, "매일 운동", date=today,
+        start_time=time(7, 0), end_time=time(7, 0),
+        repeat_rule={"freq": "daily", "interval": 1,
+                     "end_type": "never"}))
+    tomorrow = today + timedelta(days=1)
+    after = today + timedelta(days=2)
+    win.calendar.select(today)
+    win.refresh()
+    win._select_card(rep_id)
+    win._ask_repeat_delete = lambda *a: "one"
+    win._delete_selected()
+    app.processEvents()
+    check("반복 삭제 '이 일정만': 오늘 회차만 빠짐",
+          not any(e.id == rep_id for e in store.events_on(today))
+          and store.get_event(rep_id).deleted_at is None)
+    check("반복 삭제 '이 일정만': 다음 날은 유지",
+          any(e.id == rep_id for e in store.events_on(tomorrow)))
+
+    win.calendar.select(tomorrow)
+    win.refresh()
+    win._select_card(rep_id)
+    win._ask_repeat_delete = lambda *a: "following"
+    win._delete_selected(tomorrow)
+    app.processEvents()
+    rep_after = store.get_event(rep_id)
+    check("반복 삭제 '이 일정 이후 모두': 내일부터 없음",
+          not any(e.id == rep_id for e in store.events_on(tomorrow))
+          and not any(e.id == rep_id for e in store.events_on(after))
+          and rep_after.repeat_rule.get("end_type") == "until")
+
+    rep2_id = store.add_event(Event(
+        None, "주간 모임", date=today, repeat_type="weekly"))
+    win.calendar.select(today)
+    win.refresh()
+    win._select_card(rep2_id)
+    win._ask_repeat_delete = lambda *a: "all"
+    win._delete_selected(today)
+    app.processEvents()
+    check("반복 삭제 '관련된 일정 모두': 휴지통",
+          store.get_event(rep2_id).deleted_at is not None)
+    del win._ask_repeat_delete
 
     print("[미니 달력]")
     win._toggle_mini()
@@ -1681,7 +1802,7 @@ def main():
             _order["alarm_confirmed"] = not _popup.isVisible()
             win.scheduler.open_popups.pop((987654, today), None)
             # 저장하고 닫는다
-            dlg.title_edit.setText("편집 순서 테스트 일정")
+            dlg.memo_edit.setPlainText("편집 순서 테스트 일정")
             dlg._on_save()
         except Exception as exc:  # 모달 안에서 죽지 않게 기록만 한다
             _order["error"] = repr(exc)
@@ -1722,7 +1843,7 @@ def main():
 
     def _cancel_editor():
         if win._event_dialog is not None:
-            win._event_dialog.title_edit.setText("취소될 일정")
+            win._event_dialog.memo_edit.setPlainText("취소될 일정")
             win._event_dialog.reject()
 
     _QTimer.singleShot(50, _cancel_editor)
