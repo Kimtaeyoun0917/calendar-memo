@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
 from crashlog import log_exception, run_guarded
 from db import Alarm, Event, Store
 from hotkeys import bring_to_front
-from textutil import linkify_html
+from textutil import format_clock, linkify_html
 from theme import DARK, LIGHT, scaled
 
 CHECK_INTERVAL_MS = 15_000  # 15초마다 검사
@@ -43,9 +43,9 @@ def alarm_label_text(alarm: Alarm, event: Event) -> str:
         else:
             text = f"⏰ 일정 {alarm.offset_minutes}분 전 알람"
         if event.start_time:
-            text += f" (시작 {event.start_time.strftime('%H:%M')})"
+            text += f" (시작 {format_clock(event.start_time)})"
         return text
-    return f"⏰ {alarm.alarm_time.strftime('%H:%M')} 알람"
+    return f"⏰ {format_clock(alarm.alarm_time)} 알람"
 
 
 def _snooze_buttons(on_snooze) -> tuple[QHBoxLayout, dict]:

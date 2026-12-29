@@ -23,14 +23,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-def format_time_text(hour: int, minute: int,
-                     hour_format: int = 24) -> str:
-    """시간을 표시 문자열로. 12시간제는 오전/오후를 붙인다."""
-    if hour_format == 12:
-        meridiem = "오전" if hour < 12 else "오후"
-        hour12 = hour % 12 or 12
-        return f"{meridiem} {hour12}:{minute:02d}"
-    return f"{hour:02d}:{minute:02d}"
+from textutil import format_time_text  # noqa: F401 (기존 import 경로 유지)
 
 
 _COLON_RE = re.compile(r"^(\d{1,2})\s*:\s*(\d{1,2})$")

@@ -114,6 +114,7 @@ from share import (
     payload_entries,
 )
 from smart import find_conflicts, parse_natural
+from textutil import format_clock, set_hour_format
 from theme import apply_theme, current as current_theme, event_colors, \
     scaled
 from weather import geocode, get_weather, weather_label
@@ -342,6 +343,14 @@ class MainWindow(QMainWindow):
         configure_crash_logging(store.data_dir)
         self._force_quit = False
         self.settings = QSettings("CalendarMemo", "CalendarMemo")
+        # 시간 표시 형식(24/12시간제)을 달력·카드·공유 등 전체에 적용한다.
+        try:
+            saved_hour_format = int(self.settings.value(
+                "hour_format", 24, type=int))
+        except (TypeError, ValueError):
+            saved_hour_format = 24
+        set_hour_format(saved_hour_format)
+        self._hour_format = (12 if saved_hour_format == 12 else 24)
         self.weather_by_date: dict[date, dict] = {}
         self._weather_update_in_progress = False
         self._weather_update_pending = False
@@ -1076,10 +1085,10 @@ class MainWindow(QMainWindow):
             when = "종일"
             range_text = "종일"
         elif ev.start_time:
-            when = ev.start_time.strftime("%H:%M")
+            when = format_clock(ev.start_time)
             range_text = when
             if ev.end_time:
-                range_text += f" ~ {ev.end_time.strftime('%H:%M')}"
+                range_text += f" ~ {format_clock(ev.end_time)}"
         else:
             when = ""
             range_text = ""
@@ -1103,6 +1112,8 @@ class MainWindow(QMainWindow):
         texts.addWidget(title_label)
 
         sub_parts = [p for p in (range_text,) if p]
+        if ev.category:
+            sub_parts.append(f"🏷 {ev.category}")
         if sub_parts:
             sub = QLabel(" · ".join(sub_parts))
             sub.setStyleSheet(
@@ -1179,6 +1190,19 @@ class MainWindow(QMainWindow):
         finally:
             self._event_dialog = None
             dialog.deleteLater()
+            self._sync_hour_format()
+
+    def _sync_hour_format(self) -> None:
+        """일정 창·설정에서 바꿀 수 있는 24/12시간제를 전체 화면에 반영한다."""
+        try:
+            value = int(self.settings.value("hour_format", 24, type=int))
+        except (TypeError, ValueError):
+            value = 24
+        value = 12 if value == 12 else 24
+        if value != getattr(self, "_hour_format", 24):
+            self._hour_format = value
+            set_hour_format(value)
+            self.refresh()
 
     def _add_event(self, day: date, prefill: dict | None = None) -> None:
         dialog = EventDialog(self.store, day, parent=self,
@@ -1552,6 +1576,38 @@ class MainWindow(QMainWindow):
             "alarms": self.store.get_alarms(event.id),
         }
 
+    def _share_item_occurrence(self, event, day,
+                               include_attachments: bool = True) -> dict:
+        """반복 일정의 한 회차(day)만 떼어낸 공유 항목.
+
+        기간별 공유에서 반복 일정을 펼칠 때 쓴다. 반복 규칙은 빼고
+        그 날짜의 일회성 일정으로 만들며, 알람도 그 날짜 기준으로 옮긴다.
+        """
+        from dataclasses import replace as _replace
+        occurrence = _replace(
+            event, date=day, repeat_type="none", repeat_until=None,
+            repeat_rule=None)
+        data = event_to_dict(occurrence)
+        # 펼친 회차마다 ICS UID가 겹치지 않게 날짜를 붙인 id를 준다
+        # (앱으로 다시 가져올 때는 id를 쓰지 않는다).
+        data["id"] = f"{event.id}-{day.isoformat()}"
+        alarms = []
+        for alarm in self.store.get_alarms(event.id):
+            if not alarm.enabled:
+                continue
+            alarms.append(_replace(
+                alarm, id=None, repeat_type="once",
+                start_date=day, end_date=day))
+        attachments = []
+        if include_attachments:
+            attachments = [{
+                "filename": att.filename,
+                "path": str(self.store.attachment_path(att)),
+                "is_image": att.is_image,
+            } for att in self.store.list_attachments(event.id)]
+        return {"event": data,
+                "attachments": attachments, "alarms": alarms}
+
     def _share_event_html(self, event_id: int) -> None:
         event = self.store.get_event(event_id)
         if event is None:
@@ -1577,15 +1633,24 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "공유 완료", message)
 
     def _share_multiple_events(self) -> None:
-        """날짜 범위를 골라 여러 일정을 한 파일로 공유한다."""
+        """기간·분류를 골라 여러 일정을 한 파일로 공유한다."""
         dialog = MultiShareDialog(
             self.store, self.calendar.selected, parent=self)
         if dialog.exec() != MultiShareDialog.DialogCode.Accepted:
             return
         items = []
-        for event_id in dialog.selected_event_ids():
-            event = self.store.get_event(event_id)
-            if event is not None:
+        attached_seen: set = set()
+        for entry in dialog.selected_entries():
+            event = self.store.get_event(entry["event_id"])
+            if event is None:
+                continue
+            if entry.get("one_off"):
+                # 반복 일정을 펼친 회차: 첨부는 첫 회차에만 싣는다.
+                include = event.id not in attached_seen
+                attached_seen.add(event.id)
+                items.append(self._share_item_occurrence(
+                    event, entry["date"], include_attachments=include))
+            else:
                 items.append(self._share_item(event))
         if not items:
             return
@@ -1636,7 +1701,7 @@ class MainWindow(QMainWindow):
         if not conflicts:
             return True
         lines = "\n".join(
-            f"· {c.start_time.strftime('%H:%M') if c.start_time else '종일'}"
+            f"· {format_clock(c.start_time) if c.start_time else '종일'}"
             f" {c.title}" for c in conflicts)
         answer = QMessageBox.question(
             self, "같은 시간대 일정 알림",
@@ -1649,10 +1714,12 @@ class MainWindow(QMainWindow):
     def _share_entry_summary(entry: dict) -> str:
         event = event_from_dict(entry.get("event") or {})
         time_label = ("종일" if event.all_day or event.start_time is None
-                      else event.start_time.strftime("%H:%M")
-                      + (f" ~ {event.end_time.strftime('%H:%M')}"
+                      else format_clock(event.start_time)
+                      + (f" ~ {format_clock(event.end_time)}"
                          if event.end_time else ""))
         parts = [f"{event.date.isoformat()} {time_label}  {event.title}"]
+        if event.category:
+            parts.append(f"🏷 {event.category}")
         attachments = entry.get("attachments") or []
         if attachments:
             parts.append(f"첨부 {len(attachments)}개")
@@ -1677,7 +1744,7 @@ class MainWindow(QMainWindow):
                 None if event.all_day else event.end_time,
                 exclude_id=event.id)
             for c in conflicts:
-                when = (c.start_time.strftime("%H:%M")
+                when = (format_clock(c.start_time)
                         if c.start_time else "종일")
                 lines.append(
                     f"· {event.date.isoformat()} {when} {c.title} "
@@ -1791,8 +1858,8 @@ class MainWindow(QMainWindow):
             alarms_data = entry.get("alarms") or []
             time_label = ("종일" if event.all_day
                           or event.start_time is None
-                          else event.start_time.strftime("%H:%M")
-                          + (f" ~ {event.end_time.strftime('%H:%M')}"
+                          else format_clock(event.start_time)
+                          + (f" ~ {format_clock(event.end_time)}"
                              if event.end_time else ""))
             summary = [
                 f"제목: {event.title}",
@@ -1956,6 +2023,7 @@ class MainWindow(QMainWindow):
             backup_callback=self._backup,
             restore_callback=self._restore_backup,
             full_backup_callback=self._full_backup,
+            store=self.store,
         )
         if dialog.exec() != SettingsDialog.DialogCode.Accepted:
             return
@@ -1992,6 +2060,7 @@ class MainWindow(QMainWindow):
         if failures:
             QMessageBox.warning(
                 self, "단축키 등록 실패", "\n".join(failures))
+        self._sync_hour_format()
         self.refresh()
 
     def _backup(self) -> None:
@@ -2827,20 +2896,36 @@ def _run_self_test(argv: list[str]) -> int:
             raise RuntimeError("시간 직접 입력 실패")
         checks.append("time-picker")
 
+        from db import DEFAULT_CATEGORIES
+        category_names = [c.name for c in store.list_categories()]
+        if not all(name in category_names
+                   for name, _color in DEFAULT_CATEGORIES):
+            raise RuntimeError("기본 분류 초기화 실패")
+        cat_colors = store.category_colors()
+        checks.append("categories")
+
         from event_dialog import EventDialog
         dlg = EventDialog(store, date(2026, 1, 5))
         if hasattr(dlg, "title_edit") or hasattr(dlg, "category_combo") \
                 or hasattr(dlg, "location_edit"):
             raise RuntimeError("삭제한 입력칸이 남아 있음")
+        if "업무" not in dlg._category_checks:
+            raise RuntimeError("분류 체크박스 없음")
+        dlg._category_checks["업무"].setChecked(True)
+        if dlg._selected_category() != "업무" \
+                or dlg.color_combo.currentData() != cat_colors["업무"]:
+            raise RuntimeError("분류 선택/색 연동 실패")
         if dlg.end_picker.time_value() != dlg.start_picker.time_value():
             raise RuntimeError("기본 종료 시간이 시작 시간과 다름")
         dlg.start_picker.edit.setText("1130")
         if dlg.end_picker.time_value() != time(11, 30):
             raise RuntimeError("시작 시간 변경 시 종료 시간 동기화 실패")
         dlg.memo_edit.setPlainText("자가 진단 일정\n본문")
+        dlg.repeat_none_radio.setChecked(True)
         dlg._on_save()
         if dlg.result_event is None \
-                or dlg.result_event.title != "자가 진단 일정":
+                or dlg.result_event.title != "자가 진단 일정" \
+                or dlg.result_event.category != "업무":
             raise RuntimeError("메모 첫 줄 제목 생성 실패")
         checks.append("event-dialog")
         dlg.close()

@@ -5,16 +5,19 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from PyQt6.QtCore import QDate, Qt
-from PyQt6.QtGui import QFont, QKeySequence
+from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDateEdit,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -37,6 +40,7 @@ except ImportError:  # pragma: no cover
 
 from autostart import is_autostart_enabled
 from db import Store
+from textutil import format_clock
 
 
 def _hint(text: str) -> QLabel:
@@ -48,6 +52,178 @@ def _hint(text: str) -> QLabel:
     return label
 
 
+class CategoryManagerWidget(QWidget):
+    """분류 추가·이름 변경·색 변경·삭제.
+
+    변경은 바로 Store(DB)에 저장되므로 앱을 다시 켜도 유지되고
+    백업에도 함께 들어간다.
+    """
+
+    def __init__(self, store: Store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.new_color = ""
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "일정의 분류입니다. 분류마다 색을 정할 수 있고, 일정에서 "
+            "분류를 체크하면 그 색이 일정 색으로 쓰입니다."))
+        self.list_widget = QListWidget()
+        self.list_widget.setMinimumHeight(180)
+        layout.addWidget(self.list_widget, stretch=1)
+
+        edit_row = QHBoxLayout()
+        self.color_button = QPushButton("색 바꾸기")
+        self.color_button.setToolTip("선택한 분류의 색을 바꿉니다")
+        self.color_button.clicked.connect(self._change_color)
+        self.rename_button = QPushButton("이름 바꾸기")
+        self.rename_button.clicked.connect(self._rename)
+        self.delete_button = QPushButton("삭제")
+        self.delete_button.clicked.connect(self._delete_selected)
+        for btn in (self.color_button, self.rename_button,
+                    self.delete_button):
+            edit_row.addWidget(btn)
+        edit_row.addStretch(1)
+        layout.addLayout(edit_row)
+
+        add_row = QHBoxLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("새 분류 이름 (예: 기념일, 출장)")
+        self.name_edit.returnPressed.connect(self._add)
+        self.new_color_button = QPushButton("색 선택")
+        self.new_color_button.setToolTip(
+            "새 분류에 쓸 색 (고르지 않으면 색을 자동으로 정합니다)")
+        self.new_color_button.clicked.connect(self._pick_new_color)
+        self.add_button = QPushButton("분류 추가")
+        self.add_button.clicked.connect(self._add)
+        add_row.addWidget(self.name_edit, stretch=1)
+        add_row.addWidget(self.new_color_button)
+        add_row.addWidget(self.add_button)
+        layout.addLayout(add_row)
+        self._update_new_color_button()
+        self.reload()
+
+    @staticmethod
+    def _swatch(color: str, size: int = 16) -> QPixmap:
+        pixmap = QPixmap(size, size)
+        pixmap.fill(QColor(color or "#dbeafe"))
+        return pixmap
+
+    def _update_new_color_button(self) -> None:
+        self.new_color_button.setIcon(
+            QIcon(self._swatch(self.new_color)) if self.new_color else QIcon())
+
+    def reload(self) -> None:
+        self.list_widget.clear()
+        for cat in self.store.list_categories():
+            item = QListWidgetItem(cat.name)
+            item.setIcon(QIcon(self._swatch(cat.color)))
+            item.setData(Qt.ItemDataRole.UserRole, cat.id)
+            item.setToolTip(f"{cat.name} · 색 {cat.color}")
+            self.list_widget.addItem(item)
+        if self.list_widget.count():
+            self.list_widget.setCurrentRow(0)
+
+    def _selected_category(self):
+        item = self.list_widget.currentItem()
+        if item is None:
+            return None
+        return self.store.get_category(item.data(Qt.ItemDataRole.UserRole))
+
+    def _pick_new_color(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(self.new_color or "#bfdbfe"), self, "새 분류 색")
+        if color.isValid():
+            self.new_color = color.name()
+            self._update_new_color_button()
+
+    def _add(self) -> None:
+        name = self.name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "분류 추가", "분류 이름을 입력하세요.")
+            self.name_edit.setFocus()
+            return
+        try:
+            self.store.add_category(name, self.new_color)
+        except ValueError as exc:
+            QMessageBox.warning(self, "분류 추가", str(exc))
+            return
+        self.name_edit.clear()
+        self.new_color = ""
+        self._update_new_color_button()
+        self.reload()
+        for i in range(self.list_widget.count()):
+            if self.list_widget.item(i).text() == name:
+                self.list_widget.setCurrentRow(i)
+                break
+
+    def _change_color(self) -> None:
+        cat = self._selected_category()
+        if cat is None:
+            return
+        color = QColorDialog.getColor(
+            QColor(cat.color or "#bfdbfe"), self, f"{cat.name} 색")
+        if color.isValid():
+            self.set_color(cat.id, color.name())
+
+    def set_color(self, category_id: int, color: str) -> None:
+        self.store.set_category_color(category_id, color)
+        self.reload()
+
+    def _rename(self) -> None:
+        cat = self._selected_category()
+        if cat is None:
+            return
+        text, ok = QInputDialog.getText(
+            self, "분류 이름 바꾸기", "새 이름:", text=cat.name)
+        if ok:
+            self.rename(cat.id, text)
+
+    def rename(self, category_id: int, new_name: str) -> bool:
+        try:
+            self.store.update_category(category_id, name=new_name)
+        except ValueError as exc:
+            QMessageBox.warning(self, "분류 이름 바꾸기", str(exc))
+            return False
+        self.reload()
+        return True
+
+    def _delete_selected(self) -> None:
+        cat = self._selected_category()
+        if cat is None:
+            return
+        answer = QMessageBox.question(
+            self, "분류 삭제",
+            f"'{cat.name}' 분류를 삭제할까요?\n"
+            "이 분류를 쓰던 일정은 분류만 비워지고 일정과 색은 "
+            "그대로 남습니다.")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.delete(cat.id)
+
+    def delete(self, category_id: int) -> None:
+        self.store.delete_category(category_id)
+        self.reload()
+
+
+class CategoryManagerDialog(QDialog):
+    """분류 관리 창 (일정 편집 창의 '분류 편집' 버튼)."""
+
+    def __init__(self, store: Store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("분류 관리")
+        self.setMinimumSize(480, 430)
+        layout = QVBoxLayout(self)
+        self.manager = CategoryManagerWidget(store, self)
+        layout.addWidget(self.manager, stretch=1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Close)
+        buttons.button(
+            QDialogButtonBox.StandardButton.Close).setText("닫기")
+        buttons.rejected.connect(self.accept)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+
+
 class SettingsDialog(QDialog):
     """폰트·단축키·표시·스마트 기능·데이터 옵션."""
 
@@ -57,9 +233,11 @@ class SettingsDialog(QDialog):
                  current_data_dir="",
                  backup_callback=None,
                  restore_callback=None,
-                 full_backup_callback=None):
+                 full_backup_callback=None,
+                 store=None):
         super().__init__(parent)
         self.settings = settings
+        self.store = store
         self.holiday_update_callback = holiday_update_callback
         self.backup_callback = backup_callback
         self.restore_callback = restore_callback
@@ -72,6 +250,9 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._scroll(self._general_tab(holiday_last_updated)),
                     "일반")
         tabs.addTab(self._scroll(self._smart_tab()), "스마트 기능")
+        if store is not None:
+            self.category_manager = CategoryManagerWidget(store)
+            tabs.addTab(self._scroll(self.category_manager), "분류·색상")
         tabs.addTab(self._scroll(self._data_tab(current_data_dir)),
                     "데이터·연동")
         layout.addWidget(tabs, stretch=1)
@@ -706,9 +887,11 @@ class EventDetailDialog(QDialog):
         if event.all_day or not event.start_time:
             when += " · 종일"
         else:
-            when += f" · {event.start_time.strftime('%H:%M')}"
+            when += f" · {format_clock(event.start_time)}"
             if event.end_time:
-                when += f" ~ {event.end_time.strftime('%H:%M')}"
+                when += f" ~ {format_clock(event.end_time)}"
+        if event.category:
+            when += f" · 🏷 {event.category}"
         if is_repeating(event):
             when += " · 🔁 반복 일정"
         if alarms_enabled:
@@ -774,23 +957,47 @@ class EventDetailDialog(QDialog):
 
 
 class MultiShareDialog(QDialog):
-    """날짜 범위를 골라 여러 일정을 한 번에 공유할 목록을 정한다.
+    """기간과 분류를 골라 여러 일정을 한 번에 공유할 목록을 정한다.
 
-    범위를 바꾸면 그 기간에 걸치는 일정이 체크 목록으로 다시 뜬다.
-    반복 일정은 한 번만 실리고 반복 규칙이 함께 공유된다.
+    - 기간: 오늘 / 이번 주(월~일) / 이번 달 / 직접 기간(시작일~종료일)
+    - 분류: 체크한 분류에 속한 일정만 보낸다 (분류 전체 선택/해제 포함)
+    - 반복 일정은 기간 안의 회차만 펼쳐서(전개) 공유할 수 있다.
+      펼치기를 끄면 반복 규칙 그대로 한 번만 실린다.
     """
+
+    PERIOD_CUSTOM = "custom"
+    PERIOD_TODAY = "today"
+    PERIOD_WEEK = "week"
+    PERIOD_MONTH = "month"
 
     def __init__(self, store: Store, start: date, parent=None):
         super().__init__(parent)
         self.store = store
+        self._entries: list[dict] = []
+        self._listed_keys: set = set()
+        self._list_built = False
         self.setWindowTitle("여러 일정 한 번에 공유")
-        self.setMinimumSize(480, 520)
+        self.setMinimumSize(540, 700)
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(
-            "공유할 날짜 범위를 고르고, 보낼 일정에 체크하세요. "
+            "공유할 기간과 분류를 고르고, 보낼 일정에 체크하세요. "
             "받는 사람은 전체 반영·개별 반영·보기만 하기를 "
             "고를 수 있습니다."))
+
+        # -- 기간 ----------------------------------------------------------
+        period_row = QHBoxLayout()
+        self.period_combo = QComboBox()
+        for label, key in (("직접 기간", self.PERIOD_CUSTOM),
+                           ("오늘", self.PERIOD_TODAY),
+                           ("이번 주 (월~일)", self.PERIOD_WEEK),
+                           ("이번 달", self.PERIOD_MONTH)):
+            self.period_combo.addItem(label, key)
+        period_row.addWidget(QLabel("기간"))
+        period_row.addWidget(self.period_combo)
+        period_row.addStretch(1)
+        layout.addLayout(period_row)
+
         range_row = QHBoxLayout()
         self.start_edit = QDateEdit(
             QDate(start.year, start.month, start.day))
@@ -806,6 +1013,38 @@ class MultiShareDialog(QDialog):
         range_row.addWidget(self.end_edit)
         range_row.addStretch(1)
         layout.addLayout(range_row)
+
+        # -- 분류별 공유 ---------------------------------------------------
+        layout.addWidget(QLabel(
+            "<b>분류별 공유</b> — 체크한 분류의 일정만 보냅니다"))
+        cat_row = QHBoxLayout()
+        self.category_widget = QWidget()
+        self.category_grid = QGridLayout(self.category_widget)
+        self.category_grid.setContentsMargins(0, 0, 0, 0)
+        self.category_grid.setHorizontalSpacing(12)
+        self.category_grid.setVerticalSpacing(4)
+        cat_row.addWidget(self.category_widget, stretch=1)
+        cat_buttons = QVBoxLayout()
+        cat_all = QPushButton("분류 전체 선택")
+        cat_none = QPushButton("분류 전체 해제")
+        cat_all.clicked.connect(lambda: self._set_all_categories(True))
+        cat_none.clicked.connect(lambda: self._set_all_categories(False))
+        cat_buttons.addWidget(cat_all)
+        cat_buttons.addWidget(cat_none)
+        cat_row.addLayout(cat_buttons)
+        layout.addLayout(cat_row)
+        self._category_checks: dict = {}
+        self._build_category_checks()
+
+        self.expand_repeat_check = QCheckBox(
+            "반복 일정은 이 기간의 회차만 펼쳐서 공유")
+        self.expand_repeat_check.setChecked(True)
+        self.expand_repeat_check.setToolTip(
+            "체크하면 기간 안에 있는 반복 일정의 날짜만 각각 일정으로 "
+            "들어갑니다(받는 사람 캘린더에 반복이 계속 생기지 않음). "
+            "해제하면 반복 규칙 그대로 한 번만 실립니다.")
+        self.expand_repeat_check.toggled.connect(lambda _c: self._reload())
+        layout.addWidget(self.expand_repeat_check)
 
         self.event_list = QListWidget()
         layout.addWidget(self.event_list, stretch=1)
@@ -833,65 +1072,214 @@ class MultiShareDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-        self.start_edit.dateChanged.connect(lambda _d: self._reload())
-        self.end_edit.dateChanged.connect(lambda _d: self._reload())
-        self.event_list.itemChanged.connect(
-            lambda _item: self._update_count())
+        self.period_combo.currentIndexChanged.connect(
+            self._on_period_changed)
+        self.start_edit.dateChanged.connect(self._on_date_changed)
+        self.end_edit.dateChanged.connect(self._on_date_changed)
+        self.event_list.itemChanged.connect(lambda _item: self._update_count())
         self._reload()
+
+    # -- 분류 필터 -----------------------------------------------------------
+
+    def _build_category_checks(self) -> None:
+        while self.category_grid.count():
+            item = self.category_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._category_checks = {}
+        entries = [(c.name, c.color) for c in self.store.list_categories()]
+        entries.append(("", ""))  # (분류 없음)
+        for i, (name, color) in enumerate(entries):
+            check = QCheckBox(name or "(분류 없음)")
+            if color:
+                pixmap = QPixmap(12, 12)
+                pixmap.fill(QColor(color))
+                check.setIcon(QIcon(pixmap))
+            check.setChecked(True)
+            check.toggled.connect(
+                lambda _c: self._reload())
+            self.category_grid.addWidget(check, i // 4, i % 4)
+            self._category_checks[name] = check
+
+    def _set_all_categories(self, checked: bool) -> None:
+        for check in self._category_checks.values():
+            check.blockSignals(True)
+            check.setChecked(checked)
+            check.blockSignals(False)
+        self._reload()
+
+    def selected_categories(self) -> set:
+        return {name for name, check in self._category_checks.items()
+                if check.isChecked()}
+
+    # -- 기간 ---------------------------------------------------------------
 
     def date_range(self) -> tuple[date, date]:
         start = self.start_edit.date().toPyDate()
         end = self.end_edit.date().toPyDate()
         return (start, end) if start <= end else (end, start)
 
+    def _set_range(self, first: date, last: date) -> None:
+        for edit, value in ((self.start_edit, first),
+                            (self.end_edit, last)):
+            edit.blockSignals(True)
+            edit.setDate(QDate(value.year, value.month, value.day))
+            edit.blockSignals(False)
+        self._reload()
+
+    def set_period(self, key: str) -> None:
+        """기간 프리셋을 고른다 (today / week / month / custom)."""
+        for i in range(self.period_combo.count()):
+            if self.period_combo.itemData(i) == key:
+                self.period_combo.setCurrentIndex(i)
+                return
+
+    def _on_period_changed(self, *_args) -> None:
+        key = self.period_combo.currentData()
+        if key == self.PERIOD_CUSTOM:
+            self._reload()
+            return
+        today = date.today()
+        if key == self.PERIOD_TODAY:
+            first = last = today
+        elif key == self.PERIOD_WEEK:
+            first = today - timedelta(days=today.weekday())
+            last = first + timedelta(days=6)
+        elif key == self.PERIOD_MONTH:
+            first = today.replace(day=1)
+            next_month = (first.replace(day=28)
+                          + timedelta(days=4)).replace(day=1)
+            last = next_month - timedelta(days=1)
+        else:
+            first, last = self.date_range()
+        self._set_range(first, last)
+
+    def _on_date_changed(self, *_args) -> None:
+        # 날짜를 직접 바꾸면 '직접 기간'으로 바꾼다.
+        if self.period_combo.currentData() != self.PERIOD_CUSTOM:
+            self.period_combo.blockSignals(True)
+            for i in range(self.period_combo.count()):
+                if self.period_combo.itemData(i) == self.PERIOD_CUSTOM:
+                    self.period_combo.setCurrentIndex(i)
+                    break
+            self.period_combo.blockSignals(False)
+        self._reload()
+
+    # -- 목록 ---------------------------------------------------------------
+
+    def _checked_keys(self) -> set:
+        keys = set()
+        for i in range(self.event_list.count()):
+            item = self.event_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                keys.add((item.data(Qt.ItemDataRole.UserRole),
+                          item.data(Qt.ItemDataRole.UserRole + 1)))
+        return keys
+
     def _reload(self) -> None:
+        previous_checked = self._checked_keys() if self._list_built else None
+        previously_listed = set(self._listed_keys)
         first, last = self.date_range()
+        selected_cats = self.selected_categories()
+        expand = self.expand_repeat_check.isChecked()
         by_date = self.store.events_between(first, last)
-        seen: dict[int, object] = {}
+        entries: list[dict] = []
+        seen_ids: set = set()
         for day in sorted(by_date):
             for ev in by_date[day]:
-                if ev.id is not None and ev.id not in seen:
-                    seen[ev.id] = ev
-        events = sorted(
-            seen.values(),
-            key=lambda ev: (ev.date, ev.start_time is None,
-                            ev.start_time))
+                if (ev.category or "") not in selected_cats:
+                    continue
+                if not expand:
+                    # 반복 규칙 그대로 한 번만 싣는다.
+                    if ev.id in seen_ids:
+                        continue
+                    seen_ids.add(ev.id)
+                    when_day = ev.date
+                else:
+                    # 기간 안의 회차를 하나씩 펼쳐 싣는다.
+                    when_day = day
+                entries.append({
+                    "event_id": ev.id,
+                    "date": when_day,
+                    "when": when_day,
+                    "one_off": bool(expand),
+                    "sort": (0 if (ev.all_day or not ev.start_time) else 1,
+                             ev.start_time.strftime("%H:%M")
+                             if ev.start_time else "",
+                             ev.id or 0),
+                    "all_day": bool(ev.all_day or not ev.start_time),
+                    "start_time": ev.start_time,
+                    "title": ev.title,
+                    "category": ev.category or "",
+                })
+        entries.sort(key=lambda e: (e["when"], e["sort"]))
+        self._entries = entries
+
         self.event_list.blockSignals(True)
         self.event_list.clear()
-        for ev in events:
-            when = ("종일" if ev.all_day or not ev.start_time
-                    else ev.start_time.strftime("%H:%M"))
+        listed: set = set()
+        for entry in entries:
+            key = (entry["event_id"], entry["when"].isoformat())
+            listed.add(key)
+            if entry["all_day"]:
+                when = "종일"
+            else:
+                when = format_clock(entry["start_time"])
+            category = f"  🏷 {entry['category']}" if entry["category"] else ""
             item = QListWidgetItem(
-                f"{ev.date.isoformat()} {when}  {ev.title}")
-            item.setData(Qt.ItemDataRole.UserRole, ev.id)
-            item.setFlags(item.flags()
-                          | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked)
+                f"{entry['when'].isoformat()} {when}  {entry['title']}"
+                f"{category}")
+            item.setData(Qt.ItemDataRole.UserRole, entry["event_id"])
+            item.setData(Qt.ItemDataRole.UserRole + 1,
+                         entry["when"].isoformat())
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            if (previous_checked is None or key in previous_checked
+                    or key not in previously_listed):
+                item.setCheckState(Qt.CheckState.Checked)
+            else:
+                item.setCheckState(Qt.CheckState.Unchecked)
             self.event_list.addItem(item)
         self.event_list.blockSignals(False)
+        self._listed_keys = listed
+        self._list_built = True
         self._update_count()
 
     def _set_all(self, checked: bool) -> None:
         state = (Qt.CheckState.Checked if checked
                  else Qt.CheckState.Unchecked)
+        self.event_list.blockSignals(True)
         for i in range(self.event_list.count()):
             self.event_list.item(i).setCheckState(state)
+        self.event_list.blockSignals(False)
         self._update_count()
 
-    def selected_event_ids(self) -> list[int]:
-        ids = []
+    def selected_entries(self) -> list[dict]:
+        """체크된 항목들: [{"event_id", "date", "when", "one_off", ...}]."""
+        result = []
         for i in range(self.event_list.count()):
             item = self.event_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                ids.append(item.data(Qt.ItemDataRole.UserRole))
-        return ids
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
+            event_id = item.data(Qt.ItemDataRole.UserRole)
+            iso = item.data(Qt.ItemDataRole.UserRole + 1)
+            for entry in self._entries:
+                if (entry["event_id"] == event_id
+                        and entry["when"].isoformat() == iso):
+                    result.append(dict(entry))
+                    break
+        return result
+
+    def selected_event_ids(self) -> list[int]:
+        return [entry["event_id"] for entry in self.selected_entries()]
 
     def _update_count(self) -> None:
         self.count_label.setText(
             f"{len(self.selected_event_ids())}개 선택됨")
 
     def _on_accept(self) -> None:
-        if not self.selected_event_ids():
+        if not self.selected_entries():
             QMessageBox.warning(
                 self, "선택 없음", "공유할 일정을 하나 이상 고르세요.")
             return

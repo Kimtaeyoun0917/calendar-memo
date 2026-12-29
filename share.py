@@ -40,6 +40,8 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
+from textutil import format_clock
+
 # 첨부 임베드 용량 제한 (테스트에서 작은 값으로 바꿔 흉내낼 수 있게 모듈 상수로 둔다)
 MAX_TOTAL_EMBED_BYTES = 10 * 1024 * 1024    # 전체 임베드 용량: 넘으면 경고
 MAX_SINGLE_FILE_BYTES = 25 * 1024 * 1024    # 단일 파일: 넘으면 임베드 생략 + 경고
@@ -132,9 +134,9 @@ def _event_fields(event: dict) -> dict:
 def _time_label(fields: dict) -> str:
     if fields["all_day"] or fields["start_time"] is None:
         return "종일"
-    label = _fmt_time(fields["start_time"])
+    label = format_clock(fields["start_time"])
     if fields["end_time"] is not None:
-        label += f" ~ {_fmt_time(fields['end_time'])}"
+        label += f" ~ {format_clock(fields['end_time'])}"
     return label
 
 
@@ -203,6 +205,8 @@ def build_share_text(event: dict) -> str:
     repeat = _repeat_label(fields["repeat_rule"])
     if repeat:
         lines.append(f"반복: {repeat}")
+    if fields["category"].strip():
+        lines.append(f"분류: {fields['category'].strip()}")
     if fields["memo"].strip():
         lines.append("")
         lines.append("메모:")
@@ -653,6 +657,11 @@ def _event_card_html(entry: dict, index: int, multi: bool) -> str:
 
     attachments_html, _large = _attachment_html(entry)
 
+    category_html = ""
+    if fields["category"].strip():
+        category_html = ('<div class="chip">🏷 '
+                         f'{html.escape(fields["category"].strip())}</div>')
+
     apply_html = ""
     if multi:
         apply_html = (
@@ -665,6 +674,7 @@ def _event_card_html(entry: dict, index: int, multi: bool) -> str:
 <div class="accent" style="background:{accent}"></div>
 <div class="body">
 <h1>{_linkify_html(title)}</h1>
+{category_html}
 <dl>
 {chr(10).join(rows)}
 </dl>
@@ -1185,6 +1195,8 @@ def events_to_ics(events: list[dict]) -> str:
         lines.append(f"SUMMARY:{_ics_escape(fields['title'])}")
         if fields["memo"]:
             lines.append(f"DESCRIPTION:{_ics_escape(fields['memo'])}")
+        if fields["category"].strip():
+            lines.append(f"CATEGORIES:{_ics_escape(fields['category'].strip())}")
         if _COLOR_RE.match(fields["color"]):
             lines.append(f"COLOR:{fields['color']}")
         lines.append("END:VEVENT")

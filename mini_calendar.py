@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 from db import Store
 from holidays import holiday_name
 from theme import DARK, LIGHT, event_colors
+from textutil import format_clock
 from window_placement import available_screen_rects, position_at_cursor
 
 
@@ -234,7 +235,7 @@ class MiniCalendar(QWidget):
             return
         for ev in events:
             when = ("종일" if ev.all_day
-                    else ev.start_time.strftime("%H:%M")
+                    else format_clock(ev.start_time)
                     if ev.start_time else "")
             item = QListWidgetItem(f"{when}  {ev.title}")
             item.setData(Qt.ItemDataRole.UserRole, ev.id)

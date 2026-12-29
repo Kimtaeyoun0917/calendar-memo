@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for CalendarMemo (optimised v1.1.0+).
+"""PyInstaller spec for CalendarMemo (optimised v1.2.0+).
 
 Build modes (set CM_ONEFILE=1 for the portable single-file EXE):
   onedir (installer payload, fast start - no _MEI extraction on every launch):

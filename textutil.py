@@ -1,9 +1,51 @@
-"""텍스트 안의 URL 감지와 링크 변환 (UI 비의존, 테스트 가능)."""
+"""텍스트 안의 URL 감지와 링크 변환, 시간 표시 형식 (UI 비의존, 테스트 가능)."""
 
 from __future__ import annotations
 
 import html
 import re
+
+# 현재 시간 표시 형식 (24 또는 12). 설정의 hour_format 값이 앱 시작 시
+# set_hour_format()으로 들어온다. 기본은 24시간제.
+_current_hour_format = 24
+
+
+def set_hour_format(value) -> None:
+    """앱 전체 시간 표시를 24시간제/12시간제로 바꾼다."""
+    global _current_hour_format
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = 24
+    _current_hour_format = 12 if parsed == 12 else 24
+
+
+def get_hour_format() -> int:
+    return _current_hour_format
+
+
+def format_time_text(hour: int, minute: int,
+                     hour_format: int | None = None) -> str:
+    """시간을 표시 문자열로. 12시간제는 오전/오후를 붙인다.
+
+    hour_format을 생략하면 현재 앱 설정(기본 24시간제)을 따른다.
+    """
+    if hour_format is None:
+        fmt = _current_hour_format
+    else:
+        fmt = 12 if int(hour_format) == 12 else 24
+    if fmt == 12:
+        meridiem = "오전" if hour < 12 else "오후"
+        hour12 = hour % 12 or 12
+        return f"{meridiem} {hour12}:{minute:02d}"
+    return f"{hour:02d}:{minute:02d}"
+
+
+def format_clock(value, hour_format: int | None = None) -> str:
+    """datetime.time(또는 None)을 현재 시간 표시 형식의 문자열로."""
+    if value is None:
+        return ""
+    return format_time_text(value.hour, value.minute, hour_format)
 
 # http(s):// 또는 www. 로 시작하는 URL
 _URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'()\[\]{}]+", re.IGNORECASE)

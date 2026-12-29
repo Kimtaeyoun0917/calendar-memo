@@ -785,6 +785,100 @@ def test_offset_alarms_and_fields():
         store.close()
 
 
+def test_categories():
+    print("[분류(카테고리) 목록·색·추가·수정·삭제]")
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp))
+        names = [c.name for c in store.list_categories()]
+        check("기본 분류 포함 (업무·회의·의회일정·개인)",
+              all(n in names for n in ("업무", "회의", "의회일정", "개인")))
+        colors = store.category_colors()
+        check("분류마다 기본색 지정 + 서로 다름",
+              all(colors[n].startswith("#")
+                  for n in ("업무", "회의", "의회일정", "개인"))
+              and len({colors[n]
+                       for n in ("업무", "회의", "의회일정", "개인")}) == 4)
+        new_id = store.add_category("출장", "#fecaca")
+        check("분류 추가",
+              store.get_category(new_id).name == "출장"
+              and store.category_colors()["출장"] == "#fecaca")
+        auto_id = store.add_category("병원")
+        check("색 없이 추가하면 기본색 자동 지정",
+              bool(store.get_category(auto_id).color))
+        for bad in ("출장", "  ", ""):
+            raised = False
+            try:
+                store.add_category(bad)
+            except ValueError:
+                raised = True
+            check(f"잘못된 분류 이름 거부: {bad!r}", raised)
+        store.set_category_color(new_id, "#a7f3d0")
+        check("분류 색 변경 저장",
+              store.category_colors()["출장"] == "#a7f3d0")
+        ev_id = store.add_event(Event(
+            id=None, title="출장 일정", date=date(2026, 12, 30),
+            category="출장"))
+        try:
+            store.update_category(new_id, name="병원")
+            dup_raised = False
+        except ValueError:
+            dup_raised = True
+        check("다른 분류와 같은 이름으로 변경 거부", dup_raised)
+        store.update_category(new_id, name="외근", color="#bfdbfe")
+        check("분류 이름 변경 → 일정에도 반영",
+              store.get_event(ev_id).category == "외근"
+              and store.get_category(new_id).name == "외근"
+              and store.get_category(new_id).color == "#bfdbfe")
+        store.close()
+        store = Store(Path(tmp))
+        check("분류 설정 재시작 후 유지",
+              store.category_colors().get("외근") == "#bfdbfe"
+              and store.get_category_by_name("출장") is None)
+        store.delete_category(new_id)
+        ev = store.get_event(ev_id)
+        check("분류 삭제 시 일정은 보존·분류만 비움",
+              ev is not None and ev.category == "")
+        check("삭제한 분류는 목록에서 빠짐",
+              store.get_category_by_name("외근") is None)
+        # 전부 지운 뒤 다시 열어도 기본 분류가 되살아나지 않는다
+        for cat in store.list_categories():
+            store.delete_category(cat.id)
+        store.close()
+        store = Store(Path(tmp))
+        check("전부 지운 분류가 재시작 때 되살아나지 않음",
+              store.list_categories() == [])
+        store.close()
+
+    # 옛 DB 호환: categories 표가 없던 DB + 옛 일정의 분류 값 보존
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = sqlite3.connect(str(Path(tmp) / "calendar.db"))
+        conn.executescript("""
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL, date TEXT NOT NULL,
+                start_time TEXT, end_time TEXT,
+                all_day INTEGER NOT NULL DEFAULT 0,
+                memo TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            INSERT INTO events(title, date, category, created_at, updated_at)
+            VALUES ('옛 업무', '2026-12-16', '업무', '2026-12-01', '2026-12-01');
+            INSERT INTO events(title, date, category, created_at, updated_at)
+            VALUES ('옛 가족', '2026-12-17', '가족', '2026-12-01', '2026-12-01');
+        """)
+        conn.commit()
+        conn.close()
+        store = Store(Path(tmp))
+        names = [c.name for c in store.list_categories()]
+        check("옛 DB: 기본 분류가 채워짐", "업무" in names and "회의" in names)
+        check("옛 일정의 분류 이름이 분류 목록에 추가됨", "가족" in names)
+        check("옛 일정 분류 값 그대로 보존",
+              store.events_on(date(2026, 12, 16))[0].category == "업무"
+              and store.events_on(date(2026, 12, 17))[0].category == "가족")
+        store.close()
+
+
 if __name__ == "__main__":
     test_alarm_due_on()
     test_due_occurrence()
@@ -798,4 +892,5 @@ if __name__ == "__main__":
     test_autostart()
     test_complex_repeat()
     test_offset_alarms_and_fields()
+    test_categories()
     print(f"\n전부 통과 ({PASS}개 검사)")

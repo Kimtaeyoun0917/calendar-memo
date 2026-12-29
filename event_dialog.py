@@ -19,6 +19,7 @@ from typing import Optional
 from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtGui import (
     QColor,
+    QIcon,
     QKeySequence,
     QPixmap,
     QSyntaxHighlighter,
@@ -61,7 +62,7 @@ from smart import (
     find_conflicts,
     has_keyword,
 )
-from textutil import find_urls, title_from_memo
+from textutil import find_urls, format_clock, title_from_memo
 from theme import current as current_theme
 from time_picker import TimePicker
 
@@ -196,6 +197,26 @@ class EventDialog(QDialog):
 
         # -- 시간(날짜·종일·시작~종료)과 색상 --------------------------------
         form = QFormLayout()
+
+        # -- 분류 (체크로 하나 선택, 분류 색이 일정 색으로 연동) --------------
+        category_row = QHBoxLayout()
+        self.category_grid_widget = QWidget()
+        self.category_grid = QGridLayout(self.category_grid_widget)
+        self.category_grid.setContentsMargins(0, 0, 0, 0)
+        self.category_grid.setHorizontalSpacing(12)
+        self.category_grid.setVerticalSpacing(4)
+        category_row.addWidget(self.category_grid_widget, stretch=1)
+        self.category_edit_btn = QPushButton("분류 편집")
+        self.category_edit_btn.setToolTip(
+            "분류 이름·색을 추가·수정·삭제합니다")
+        self.category_edit_btn.clicked.connect(self._open_category_manager)
+        category_row.addWidget(self.category_edit_btn)
+        form.addRow("분류", category_row)
+        self._category_checks: dict[str, QCheckBox] = {}
+        initial_category = (event.category if event is not None
+                            else self.prefill.get("category", ""))
+        self._refresh_category_checks(initial_category)
+
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat("yyyy-MM-dd (ddd)")
@@ -454,7 +475,7 @@ class EventDialog(QDialog):
             if not labels:
                 return "알람 시간 선택 필요"
             return f"시작 {'·'.join(labels)} 알람"
-        when = self.alarm_time_picker.time_value().strftime("%H:%M")
+        when = format_clock(self.alarm_time_picker.time_value())
         repeat_type = self.alarm_repeat_combo.currentData()
         if repeat_type == "daily":
             return f"매일 {when} 알람"
@@ -979,13 +1000,93 @@ class EventDialog(QDialog):
 
     # -- 제목 스마트 인식 -------------------------------------------------------
 
-    def _set_color(self, hex_value: str) -> None:
+    # -- 분류 -----------------------------------------------------------------
+
+    def _refresh_category_checks(self, checked_name: str = "") -> None:
+        """분류 체크박스를 저장소의 분류 목록으로 다시 그린다."""
+        while self.category_grid.count():
+            item = self.category_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._category_checks = {}
+        was_programmatic = self._programmatic
+        self._programmatic = True
+        try:
+            categories = self.store.list_categories()
+            for i, cat in enumerate(categories):
+                check = QCheckBox(cat.name)
+                check.setToolTip(f"{cat.name} · 색 {cat.color}")
+                pixmap = QPixmap(14, 14)
+                pixmap.fill(QColor(cat.color or "#dbeafe"))
+                check.setIcon(QIcon(pixmap))
+                check.setChecked(bool(checked_name)
+                                 and cat.name == checked_name)
+                check.toggled.connect(
+                    lambda checked, name=cat.name:
+                    self._on_category_toggled(name, checked))
+                self.category_grid.addWidget(check, i // 4, i % 4)
+                self._category_checks[cat.name] = check
+            self.category_grid_widget.setVisible(bool(categories))
+        finally:
+            self._programmatic = was_programmatic
+
+    def _selected_category(self) -> str:
+        for name, check in getattr(self, "_category_checks", {}).items():
+            if check.isChecked():
+                return name
+        return ""
+
+    def _on_category_toggled(self, name: str, checked: bool) -> None:
+        """분류는 하나만 체크된다. 고른 분류의 색을 일정 색으로 연동한다."""
+        if self._programmatic or not checked:
+            return
+        was_programmatic = self._programmatic
+        self._programmatic = True
+        try:
+            for other_name, check in self._category_checks.items():
+                if other_name != name:
+                    check.setChecked(False)
+            color = self.store.category_colors().get(name, "")
+            if color:
+                self._set_color(color, f"분류 색 ({name})")
+        finally:
+            self._programmatic = was_programmatic
+        # 분류를 고르면 분류 색이 일정 색이 된다. 그 뒤에 색을 직접
+        # 바꾸면 일정별 색이 우선한다.
+        self._color_touched = False
+
+    def _open_category_manager(self) -> None:
+        from extra_dialogs import CategoryManagerDialog
+        current_id = None
+        current = self._selected_category()
+        if current:
+            cat = self.store.get_category_by_name(current)
+            current_id = cat.id if cat else None
+        dialog = CategoryManagerDialog(self.store, parent=self)
+        dialog.exec()
+        name = ""
+        if current_id is not None:
+            still = self.store.get_category(current_id)
+            name = still.name if still else ""
+        self._refresh_category_checks(name)
+
+    def _set_color(self, hex_value: str, label: str = "") -> None:
+        index = -1
         for i in range(self.color_combo.count()):
             if self.color_combo.itemData(i) == hex_value:
-                self._programmatic = True
-                self.color_combo.setCurrentIndex(i)
-                self._programmatic = False
-                return
+                index = i
+                break
+        if index < 0 and hex_value:
+            # 팔레트에 없는 색(분류 색 등)은 항목으로 추가한다.
+            self.color_combo.addItem(label or f"색 {hex_value}", hex_value)
+            index = self.color_combo.count() - 1
+        if index >= 0:
+            was_programmatic = self._programmatic
+            self._programmatic = True
+            self.color_combo.setCurrentIndex(index)
+            self._programmatic = was_programmatic
 
     def _on_start_changed(self, qtime) -> None:
         if not self._programmatic:
@@ -1274,6 +1375,7 @@ class EventDialog(QDialog):
             all_day=all_day,
             memo=memo,
             color=self.color_combo.currentData() or "",
+            category=self._selected_category(),
             repeat_rule=self._build_rule(),
         )
         return event_to_dict(ev)
@@ -1383,7 +1485,7 @@ class EventDialog(QDialog):
                 exclude_id=self.event.id if self.event else None)
             if conflicts:
                 lines = "\n".join(
-                    f"· {c.start_time.strftime('%H:%M') if c.start_time else ''}"
+                    f"· {format_clock(c.start_time) if c.start_time else ''}"
                     f" {c.title}" for c in conflicts)
                 answer = QMessageBox.question(
                     self, "같은 시간대 일정 알림",
@@ -1406,6 +1508,7 @@ class EventDialog(QDialog):
             all_day=all_day,
             memo=memo,
             color=self.color_combo.currentData() or "",
+            category=self._selected_category(),
             repeat_type="none",
             repeat_until=None,
             repeat_rule=rule,

@@ -79,9 +79,9 @@ def test_share_text():
     check("날짜/요일 포함 (2026-12-16은 수요일)",
           "2026년 12월 16일 (수요일)" in text)
     check("시간 포함", "10:00 ~ 11:30" in text)
-    check("장소·분류는 공유 텍스트에서 제외 (기능 삭제)",
-          "대전 서구" not in text and "병원" not in text
-          and "장소:" not in text and "분류:" not in text)
+    check("장소는 공유 텍스트에서 제외",
+          "대전 서구" not in text and "장소:" not in text)
+    check("분류 포함 (분류별 공유 복원)", "분류: 병원" in text)
     check("메모 포함", "보험증 챙기기" in text)
 
     all_day = build_share_text(make_event(all_day=True, start_time=None,
@@ -92,6 +92,27 @@ def test_share_text():
     repeat = build_share_text(make_event(repeat_rule=make_rule(
         weekdays=[0, 2], end_type="until", until="2027-01-31")))
     check("반복 설명 포함", "매주 월·수요일" in repeat and "2027-01-31" in repeat)
+
+
+def test_hour_format_and_category_share():
+    print("[12시간제 공유 포맷 / 분류 표시]")
+    import textutil
+    event = make_event(date=date(2026, 12, 16), start_time=time(14, 30),
+                       end_time=time(16, 0))
+    text = build_share_text(event)
+    check("24시간제 공유 텍스트", "14:30 ~ 16:00" in text)
+    document, _ = build_share_html(event, [])
+    check("공유 HTML에 분류 표시", "🏷 병원" in document)
+    try:
+        textutil.set_hour_format(12)
+        text12 = build_share_text(event)
+        check("12시간제 공유 텍스트 (오전/오후)",
+              "오후 2:30 ~ 오후 4:00" in text12)
+        document12, _ = build_share_html(event, [])
+        check("12시간제 공유 HTML", "오후 2:30 ~ 오후 4:00" in document12)
+    finally:
+        textutil.set_hour_format(24)
+    check("24시간제로 되돌림", "14:30" in build_share_text(event))
 
 
 # 1x1 투명 PNG
@@ -371,8 +392,9 @@ def test_ics_roundtrip():
           and first["start_time"] == "10:00" and first["end_time"] == "11:00")
     check("메모 줄바꿈/이스케이프 왕복", first["memo"] == memo)
     check("색상 왕복", first["color"] == "#fde68a")
-    check("장소/분류는 ICS로 내보내지 않음 (기능 삭제)",
-          "LOCATION:" not in ics and "CATEGORIES:" not in ics)
+    check("장소는 ICS로 내보내지 않음", "LOCATION:" not in ics)
+    check("분류는 ICS CATEGORIES로 내보내고 되돌림",
+          "CATEGORIES:" in ics and first["category"] == "병원")
     # 예전에 만든 ICS에 남아 있던 장소·분류도 읽을 때는 오류 없이 받아들인다.
     legacy_ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
                   "BEGIN:VEVENT\r\nDTSTART:20261216T100000\r\n"
@@ -568,6 +590,7 @@ def test_weather_cache():
 
 def main():
     test_share_text()
+    test_hour_format_and_category_share()
     test_share_html()
     test_share_import_roundtrip()
     test_multi_share()

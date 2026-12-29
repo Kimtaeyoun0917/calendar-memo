@@ -1853,6 +1853,295 @@ def main():
           == str(_cmemo_path.resolve())
           and _share_path_from_args(["--minimized"]) is None)
 
+    print("[분류 체크·색 연동·분류 관리]")
+    from PyQt6.QtCore import QDate as _QCatDate
+    from extra_dialogs import CategoryManagerDialog, CategoryManagerWidget
+    from share import parse_share_payload as _parse_share, \
+        payload_entries as _share_entries
+    from textutil import set_hour_format as _set_hour_format
+
+    _cat_colors = store.category_colors()
+    _cat_dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    _cat_dlg.show()
+    app.processEvents()
+    check("일정 창에 기본 분류 체크박스 (업무·회의·의회일정·개인)",
+          all(n in _cat_dlg._category_checks
+              for n in ("업무", "회의", "의회일정", "개인")))
+    check("새 일정 분류 기본값은 체크 없음",
+          _cat_dlg._selected_category() == "")
+    _cat_dlg._category_checks["업무"].setChecked(True)
+    app.processEvents()
+    check("분류를 체크하면 그 분류 색이 일정 색으로 연동",
+          _cat_dlg._selected_category() == "업무"
+          and _cat_dlg.color_combo.currentData() == _cat_colors["업무"])
+    _cat_dlg._category_checks["회의"].setChecked(True)
+    app.processEvents()
+    check("분류는 하나만 체크 (업무는 풀림)",
+          _cat_dlg._selected_category() == "회의"
+          and not _cat_dlg._category_checks["업무"].isChecked()
+          and _cat_dlg.color_combo.currentData() == _cat_colors["회의"])
+    # 분류 뒤에 색을 직접 바꾸면 일정별 색이 우선한다
+    for _i in range(_cat_dlg.color_combo.count()):
+        if _cat_dlg.color_combo.itemData(_i) == "#fecaca":
+            _cat_dlg.color_combo.setCurrentIndex(_i)
+    app.processEvents()
+    _cat_dlg.memo_edit.setPlainText("분류 연동 일정")
+    _cat_dlg.repeat_none_radio.setChecked(True)
+    _cat_dlg._on_save()
+    app.processEvents()
+    _cat_saved = _cat_dlg.result_event
+    check("분류·일정별 색 저장",
+          _cat_saved is not None and _cat_saved.category == "회의"
+          and _cat_saved.color == "#fecaca"
+          and _cat_saved.repeat_rule is None)
+    win._apply_dialog(_cat_dlg)
+    app.processEvents()
+    _cat_ev_id = _cat_saved.id
+    check("저장된 일정에 분류 유지",
+          store.get_event(_cat_ev_id).category == "회의")
+    _cat_dlg2 = EventDialog(
+        store, today, event=store.get_event(_cat_ev_id),
+        parent=win, settings=win.settings)
+    _cat_dlg2.show()
+    app.processEvents()
+    check("기존 일정 편집 시 체크된 분류·색 표시",
+          _cat_dlg2._selected_category() == "회의"
+          and _cat_dlg2.color_combo.currentData() == "#fecaca")
+    _cat_dlg2.close()
+    # 분류 관리: 추가·이름 변경·색 변경·삭제
+    _mgr = CategoryManagerWidget(store)
+    _mgr.name_edit.setText("출장")
+    _mgr.new_color = "#c7d2fe"
+    _mgr.add_button.click()
+    app.processEvents()
+    _chul = store.get_category_by_name("출장")
+    check("분류 관리: 새 분류 추가·색 저장",
+          _chul is not None
+          and store.category_colors()["출장"] == "#c7d2fe")
+    check("분류 관리: 이름 바꾸기",
+          _mgr.rename(_chul.id, "외근")
+          and store.get_category_by_name("외근") is not None
+          and store.get_category_by_name("출장") is None)
+    _mgr.set_color(_chul.id, "#fde68a")
+    check("분류 관리: 색 바꾸기",
+          store.category_colors()["외근"] == "#fde68a")
+    _cat_dlg3 = EventDialog(store, today, parent=win, settings=win.settings)
+    check("새 분류가 일정 창 체크박스에 보임",
+          "외근" in _cat_dlg3._category_checks)
+    check("분류 색 변경 후 체크하면 새 색 연동",
+          (_cat_dlg3._category_checks["외근"].setChecked(True),
+           app.processEvents(),
+           _cat_dlg3.color_combo.currentData())[-1] == "#fde68a")
+    _cat_dlg3.close()
+    _wai_ev = store.add_event(Event(
+        id=None, title="외근 일정", date=today + timedelta(days=3),
+        category="외근"))
+    _mgr.delete(_chul.id)
+    check("분류 삭제 시 일정은 남고 분류만 비워짐",
+          store.get_event(_wai_ev).category == ""
+          and store.get_category_by_name("외근") is None)
+    # 일정 창의 '분류 편집' 버튼 → 분류 관리 창
+    _orig_cat_exec = CategoryManagerDialog.exec
+
+    def _cat_exec(self):
+        self.show()
+        app.processEvents()
+        return CategoryManagerDialog.DialogCode.Accepted
+
+    CategoryManagerDialog.exec = _cat_exec
+    try:
+        _cat_dlg4 = EventDialog(store, today, parent=win,
+                                settings=win.settings)
+        _cat_dlg4.category_edit_btn.click()
+        app.processEvents()
+        _cat_dlg4.close()
+        check("일정 창 분류 편집 버튼 동작", True)
+    finally:
+        CategoryManagerDialog.exec = _orig_cat_exec
+    # 설정 창에 분류·색상 탭
+    _sdlg_cat = SettingsDialog(win.settings, parent=win, store=store)
+    _sdlg_cat.show()
+    app.processEvents()
+    _tabs = _sdlg_cat.findChild(QTabWidget)
+    _tab_texts = [_tabs.tabText(i) for i in range(_tabs.count())]
+    check("설정 창에 분류·색상 탭",
+          any("분류" in t for t in _tab_texts))
+    _sdlg_cat.close()
+
+    print("[기간·분류별 공유와 반복 펼치기]")
+    _d1 = today + timedelta(days=10)
+    _d2 = _d1 + timedelta(days=1)
+    _week_rule = {"freq": "weekly", "interval": 1,
+                  "weekdays": [_d2.weekday()], "monthly_mode": "date",
+                  "nth": None, "weekday": None, "end_type": "never",
+                  "until": None, "count": None}
+    store.add_event(Event(id=None, title="분류 업무 일정", date=_d1,
+                          start_time=time(9, 0), end_time=time(10, 0),
+                          category="업무"))
+    store.add_event(Event(id=None, title="분류 개인 일정", date=_d1,
+                          start_time=time(14, 0), end_time=time(15, 0),
+                          category="개인"))
+    store.add_event(Event(id=None, title="분류 없음 일정", date=_d2,
+                          start_time=time(11, 0), end_time=time(12, 0)))
+    store.add_event(Event(id=None, title="매주 회의", date=_d2,
+                          start_time=time(10, 0), end_time=time(11, 0),
+                          category="회의", repeat_rule=_week_rule))
+
+    _msd = MultiShareDialog(store, _d1, parent=win)
+    _msd.show()
+    app.processEvents()
+
+    def _ms_titles(dlg):
+        return [dlg.event_list.item(i).text()
+                for i in range(dlg.event_list.count())]
+
+    _msd.end_edit.setDate(_QCatDate(_d1.year, _d1.month, _d1.day).addDays(16))
+    app.processEvents()
+    _all_titles = _ms_titles(_msd)
+    check("직접 기간 목록에 분류별 일정이 모두 보임",
+          any("분류 업무 일정" in t for t in _all_titles)
+          and any("분류 개인 일정" in t for t in _all_titles)
+          and any("분류 없음 일정" in t for t in _all_titles))
+    _week_repeats = [t for t in _ms_titles(_msd) if "매주 회의" in t]
+    check("반복 일정은 기간 안의 회차를 펼쳐서 보여줌",
+          len(_week_repeats) == 3)
+    _msd.expand_repeat_check.setChecked(False)
+    app.processEvents()
+    check("펼치기 해제 시 반복 일정은 한 번만",
+          len([t for t in _ms_titles(_msd) if "매주 회의" in t]) == 1)
+    _msd.expand_repeat_check.setChecked(True)
+    app.processEvents()
+
+    # 분류별 공유: 체크한 분류의 일정만
+    for _name, _cb in _msd._category_checks.items():
+        _cb.setChecked(_name == "업무")
+    app.processEvents()
+    _up_titles = _ms_titles(_msd)
+    check("분류별 공유: 체크한 분류의 일정만 목록에",
+          any("분류 업무 일정" in t for t in _up_titles)
+          and len(_up_titles) == 1)
+    _msd._set_all_categories(True)
+    app.processEvents()
+    check("분류 전체 선택으로 모두 되돌아옴",
+          _ms_titles(_msd) == _all_titles)
+    _msd._set_all_categories(False)
+    app.processEvents()
+    check("분류 전체 해제 시 목록 비움",
+          _ms_titles(_msd) == [])
+    _msd._set_all_categories(True)
+    app.processEvents()
+
+    # 기간 프리셋: 오늘 / 이번 주 / 이번 달
+    _msd.set_period("today")
+    app.processEvents()
+    check("기간 프리셋: 오늘", _msd.date_range() == (today, today))
+    _msd.set_period("week")
+    app.processEvents()
+    _wk_first, _wk_last = _msd.date_range()
+    check("기간 프리셋: 이번 주(월~일)",
+          _wk_first == today - timedelta(days=today.weekday())
+          and _wk_last == _wk_first + timedelta(days=6))
+    _msd.set_period("month")
+    app.processEvents()
+    _mo_first, _mo_last = _msd.date_range()
+    check("기간 프리셋: 이번 달",
+          _mo_first == today.replace(day=1)
+          and _mo_last.month == today.month
+          and (_mo_last + timedelta(days=1)).month != today.month)
+    _msd.close()
+
+    # 분류·기간 필터로 공유 파일 생성 (반복은 기간 안 회차만)
+    _ms_path = tmp / "기간분류공유.html"
+    QFileDialog.getSaveFileName = staticmethod(
+        lambda *a, **k: (str(_ms_path), ""))
+
+    def _ms_exec(self):
+        self.show()
+        app.processEvents()
+        self.start_edit.setDate(
+            _QCatDate(_d1.year, _d1.month, _d1.day))
+        self.end_edit.setDate(
+            _QCatDate(_d1.year, _d1.month, _d1.day).addDays(16))
+        for _name, _cb in self._category_checks.items():
+            _cb.setChecked(_name == "회의")
+        app.processEvents()
+        return MultiShareDialog.DialogCode.Accepted
+
+    _orig_ms_exec = MultiShareDialog.exec
+    MultiShareDialog.exec = _ms_exec
+    try:
+        win._share_multiple_events()
+        app.processEvents()
+    finally:
+        MultiShareDialog.exec = _orig_ms_exec
+    _ms_doc = _ms_path.read_text(encoding="utf-8")
+    _ms_payload = _parse_share(_ms_doc)
+    _ms_entries = _share_entries(_ms_payload)
+    _ms_dates = sorted(e["event"]["date"] for e in _ms_entries)
+    check("분류·기간별 공유: 회의 회차 3개만 들어감",
+          _ms_dates == [
+              _d2.isoformat(),
+              (_d2 + timedelta(days=7)).isoformat(),
+              (_d2 + timedelta(days=14)).isoformat()]
+          and all("매주 회의" in e["event"]["title"]
+                  for e in _ms_entries)
+          and "분류 개인 일정" not in _ms_doc
+          and "분류 업무 일정" not in _ms_doc)
+    check("펼친 회차는 날짜별 일정으로 공유 (반복 규칙 없음)",
+          all(e["event"]["repeat_rule"] is None
+              for e in _ms_entries)
+          and all(e["event"]["category"] == "회의"
+                  for e in _ms_entries))
+    check("공유 문서에 회차별 UID·ICS 포함",
+          "BEGIN:VEVENT" in _ms_doc
+          and len({e["event"]["title"] for e in _ms_entries}) == 1)
+
+    print("[12시간제 표시가 달력·카드·상세에 반영]")
+    from extra_dialogs import EventDetailDialog
+    _hf_day = next(
+        today.replace(day=d) for d in range(1, 29)
+        if not store.events_on(today.replace(day=d))
+        and today.replace(day=d) in win.calendar.cells)
+    _hf_ev = store.add_event(Event(
+        id=None, title="시간 표시 일정", date=_hf_day,
+        start_time=time(14, 30), end_time=time(16, 0)))
+    win.settings.setValue("hour_format", 12)
+    win._sync_hour_format()
+    win.calendar.select(_hf_day)
+    win.refresh()
+    app.processEvents()
+    _hf_cell = win.calendar.cells[_hf_day]
+    _hf_labels = [lb.text() for lb in _hf_cell.event_labels
+                  if getattr(lb, "event_id", None) == _hf_ev]
+    check("12시간제: 달력 라벨에 오전/오후",
+          any("오후 2:30" in t for t in _hf_labels))
+    _hf_cards = [c.title_label.text() for c in win.event_cards
+                 if "시간 표시 일정" in c.title_label.text()]
+    check("12시간제: 일정 카드에 오전/오후",
+          any("오후 2:30" in t for t in _hf_cards))
+    _hf_detail = EventDetailDialog(
+        store.get_event(_hf_ev), _hf_day, [], store.attachment_path,
+        parent=win)
+    check("12시간제: 상세 팝업에 오전/오후",
+          "오후 2:30" in _hf_detail.when_label.text()
+          and "오후 4:00" in _hf_detail.when_label.text())
+    _hf_detail.close()
+    _hf_dlg = EventDialog(store, _hf_day, parent=win, settings=win.settings)
+    _hf_dlg.start_picker.set_time(time(14, 30))
+    app.processEvents()
+    check("12시간제: 일정 추가 창 시간 칸에도 적용",
+          _hf_dlg.start_picker.hour_format == 12
+          and _hf_dlg.start_picker.edit.text() == "오후 2:30")
+    _hf_dlg.close()
+    win.settings.setValue("hour_format", 24)
+    win._sync_hour_format()
+    win.refresh()
+    app.processEvents()
+    _hf_cards24 = [c.title_label.text() for c in win.event_cards
+                   if "시간 표시 일정" in c.title_label.text()]
+    check("24시간제로 되돌리면 카드도 24시간제",
+          any("14:30" in t for t in _hf_cards24))
+
     print("[편집 창 순서·미니 달력 드래그]")
     from PyQt6.QtCore import QPoint as _QPoint
     from PyQt6.QtCore import QTimer as _QTimer

@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 from db import Event, is_repeating
 from holidays import holiday_name
 from theme import DARK, LIGHT, event_colors, mix_colors, scaled
+from textutil import format_clock, format_time_text
 
 WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"]
 MONTH_MAX_LABELS = 3
@@ -358,7 +359,7 @@ class DayCell(QFrame):
         for i, ev in enumerate(events[:shown]):
             text = ev.title
             if not ev.all_day and ev.start_time:
-                text = f"{ev.start_time.strftime('%H:%M')} {text}"
+                text = f"{format_clock(ev.start_time)} {text}"
             if is_repeating(ev):
                 text = f"🔁{text}"
             label = self.event_labels[i]
@@ -465,7 +466,7 @@ class _HourRow(QFrame):
         layout.setContentsMargins(scaled(6, font_pt), scaled(3, font_pt),
                                   scaled(6, font_pt), scaled(3, font_pt))
         layout.setSpacing(scaled(8, font_pt))
-        label = QLabel(f"{hour:02d}:00")
+        label = QLabel(format_time_text(hour, 0))
         label.setStyleSheet(
             f"color:{self.theme.muted}; font-size:{font_pt}pt;")
         label.setFixedWidth(scaled(48, font_pt))
@@ -479,9 +480,9 @@ class _HourRow(QFrame):
     def add_event(self, ev: Event, font_pt: int) -> None:
         text = ev.title
         if ev.start_time:
-            text = f"{ev.start_time.strftime('%H:%M')} {text}"
+            text = f"{format_clock(ev.start_time)} {text}"
             if ev.end_time:
-                text += f"~{ev.end_time.strftime('%H:%M')}"
+                text += f"~{format_clock(ev.end_time)}"
         chip = EventLabel()
         chip.setText(text)
         chip.set_event(ev.id, self.day)

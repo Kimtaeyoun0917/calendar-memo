@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "",
     [switch]$SkipRelease
 )
 
@@ -8,6 +8,20 @@ $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 # 한글 테스트 출력이 콘솔 코드 페이지와 상관없이 깨지지 않게 한다.
 $env:PYTHONUTF8 = "1"
+
+# 버전의 기준은 저장소 루트의 VERSION 파일이다. (기존 워크플로는 실행 인자로
+# 기본값을 넘기므로, VERSION 파일이 있으면 그 값을 우선한다.)
+$versionFile = Join-Path $Root "VERSION"
+if (Test-Path $versionFile) {
+    $fileVersion = (Get-Content $versionFile -Raw -Encoding UTF8).Trim().TrimStart("v")
+    if ($fileVersion -match '^\d+\.\d+\.\d+$') {
+        if ($Version -and $Version -ne $fileVersion) {
+            Write-Host "Using VERSION file $fileVersion (parameter was $Version)"
+        }
+        $Version = $fileVersion
+    }
+}
+if (-not $Version) { $Version = "1.2.0" }
 
 function Run-Native([string]$Label, [scriptblock]$Block) {
     Write-Host "::group::$Label"
@@ -217,7 +231,7 @@ $notesFile = Join-Path $env:RUNNER_TEMP "cm_release_notes.md"
 $setupMB = "{0:N1}" -f ($setupSize / 1MB)
 $portableMB = "{0:N1}" -f ($portableSize / 1MB)
 $notes = @"
-달력 메모 (CalendarMemo) v$Version — 기능 수정·경량화 및 Windows 설치 프로그램 (Windows 10/11용)
+달력 메모 (CalendarMemo) v$Version — 반복 선택·시간 표시 형식·분류와 분류/기간별 공유 (Windows 10/11용)
 
 ## 다운로드
 - **CalendarMemo_Setup.exe** ($setupMB MB) — 권장: 설치 프로그램. 설치 경로 선택, 바탕화면·시작 메뉴 바로가기, Windows 시작 시 자동 실행 옵션, 설정 앱 제거 등록을 지원합니다.
@@ -225,11 +239,12 @@ $notes = @"
 - 일정 데이터는 기존과 같이 %APPDATA%\CalendarMemo 에 저장되며, 설치·업데이트·제거 때 지워지지 않습니다.
 
 ## v$Version 변경 사항
-- **반복 일정 삭제 옵션**: 반복 일정을 삭제할 때 '이 일정만 삭제' / '이 일정 이후 모두 삭제' / '관련된 일정 모두 삭제' 중에서 고를 수 있습니다.
-- **분류·장소 입력칸 제거**: 일정 창과 목록·상세·공유 표시에서 분류와 장소를 걷어냈습니다. 기존 DB·백업과는 그대로 호환됩니다.
-- **시간 직접 입력 + 종료 시간 자동 맞춤**: 시간 칸에 09:30, 1430, 14:30 처럼 직접 타이핑할 수 있고, 시작 시간을 정하거나 바꾸면 끝나는 시간이 시작 시간과 같게 자동으로 맞춰집니다 (끝나는 시간만 따로 바꾸면 그 값 유지).
-- **제목 입력칸 제거·입력 순서 정리**: 일정 창은 메모 → 시간 → 색상 → 반복·알람 → 첨부파일 순서이고, 창을 열면 바로 메모에 입력할 수 있습니다. 메모 첫 줄(앞부분)이 달력·알람·공유의 제목으로 쓰입니다.
-- **경량화·설치 프로그램**: PyInstaller --onedir 본체 + Inno Setup(LZMA2/max) 네이티브 설치 프로그램으로 바꿔 매 실행마다 압축 해제를 기다리던 지연을 없애고 설치 파일 크기를 크게 줄였습니다. 미사용 PyQt6 모듈(QtQuick/Qml/Multimedia/WebEngine/OpenGL/Svg/Sql 등)·Qt DLL·플러그인·번역·불필요 표준 라이브러리를 제외했습니다.
+- **반복: '반복 없음' / '반복' 체크란**: 새 일정의 기본은 '반복 없음'이고, '반복'을 체크해 저장하면 그 선택과 마지막 반복 설정(매일·매주 등)이 저장되어 다음 새 일정에서도 유지됩니다.
+- **시간 칸 클릭 시 전체 선택**: 시작/종료 시간 칸을 클릭하면 내용 전체가 선택되어 바로 덮어쓸 수 있습니다.
+- **24시간제 / 12시간제 선택과 저장**: 시간 옆에서 고르며 기본은 24시간제입니다. 12시간제로 바꾸면 시간 입력·달력·일정 카드·상세·알림·공유까지 '오전/오후 2:30' 형식으로 표시되고, 선택은 저장되어 유지됩니다. '오전 9:30', '오후 2:00' 같은 직접 입력도 알아듣습니다.
+- **분류(카테고리) 복원·확장**: 업무·회의·의회일정·개인·기념일·기타 기본 분류를 체크박스로 고르고(하나 선택), 분류를 고르면 그 분류의 색이 일정 색으로 연동됩니다. 분류는 추가·이름 변경·색 변경·삭제할 수 있고(일정 창의 '분류 편집' 또는 설정 → 분류·색상), 바꾼 내용은 저장되어 유지됩니다. 기존 일정 데이터·백업과 그대로 호환됩니다.
+- **분류별·기간별 공유**: 옵션 → '여러 일정 한 번에 공유'에서 기간(오늘 / 이번 주 / 이번 달 / 직접 기간)과 분류(전체 선택/해제)를 골라 한 파일로 보낼 수 있습니다. 반복 일정은 이 기간에 해당하는 회차만 펼쳐서(또는 반복 규칙 그대로) 공유합니다.
+- **공유 표시**: 공유 텍스트·HTML·ICS에 분류가 표시되고 ICS에는 CATEGORIES로 내보내집니다.
 "@
 Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 

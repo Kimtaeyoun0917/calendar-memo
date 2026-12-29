@@ -70,6 +70,34 @@ class Event:
     excluded_dates: Optional[list[str]] = None
 
 
+# 기본 분류 (이름, 기본 색상). 사용자가 이름·색을 바꾸거나
+# 새 분류를 추가·삭제할 수 있다. 분류 목록은 DB(categories)에
+# 저장되므로 앱을 다시 켜도 유지되고 백업에도 함께 들어간다.
+DEFAULT_CATEGORIES = [
+    ("업무", "#bfdbfe"),
+    ("회의", "#fde68a"),
+    ("의회일정", "#ddd6fe"),
+    ("개인", "#bbf7d0"),
+    ("기념일", "#fbcfe8"),
+    ("기타", "#e5e7eb"),
+]
+
+# 목록에 없는 분류 이름(옛 일정에만 쓰이던 값 등)에 자동으로 줄 색 후보
+CATEGORY_FALLBACK_COLORS = [
+    "#fed7aa", "#bfdbfe", "#bbf7d0", "#fde68a", "#fbcfe8",
+    "#ddd6fe", "#fecaca", "#e5e7eb", "#c7d2fe", "#99f6e4",
+]
+
+
+@dataclass
+class Category:
+    """일정 분류 (예: 업무, 회의, 의회일정, 개인)와 그 색상."""
+    id: Optional[int]
+    name: str
+    color: str = ""
+    sort_order: int = 0
+
+
 @dataclass
 class Attachment:
     id: Optional[int]
@@ -387,6 +415,19 @@ CREATE TABLE IF NOT EXISTS alarm_fires (
     acknowledged    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (alarm_id, occurrence_date)
 );
+
+CREATE TABLE IF NOT EXISTS categories (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    color      TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -474,6 +515,46 @@ class Store:
         if "offset_minutes" not in alarm_cols:
             self.conn.execute(
                 "ALTER TABLE alarms ADD COLUMN offset_minutes INTEGER")
+        self._migrate_categories()
+
+    def _migrate_categories(self) -> None:
+        """기본 분류를 채우고, 옛 일정에 쓰이던 분류 이름을 목록에 넣는다.
+
+        categories 표가 처음 생길 때 한 번만 기본 분류를 넣는다
+        (사용자가 전부 지운 경우 다시 채우지 않도록 app_meta로 표시).
+        """
+        row = self.conn.execute(
+            "SELECT value FROM app_meta"
+            " WHERE key='categories_seeded'").fetchone()
+        if row is None:
+            now = _fmt_dt(datetime.now())
+            for i, (name, color) in enumerate(DEFAULT_CATEGORIES):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO categories"
+                    "(name, color, sort_order, created_at)"
+                    " VALUES (?,?,?,?)", (name, color, i, now))
+            self.conn.execute(
+                "INSERT OR REPLACE INTO app_meta(key, value)"
+                " VALUES ('categories_seeded', '1')")
+        names = [r["name"] for r in self.conn.execute(
+            "SELECT name FROM categories ORDER BY sort_order, id")]
+        known = set(names)
+        rows = self.conn.execute(
+            "SELECT DISTINCT category FROM events"
+            " WHERE category IS NOT NULL AND TRIM(category) != ''"
+        ).fetchall()
+        now = _fmt_dt(datetime.now())
+        for r in rows:
+            name = str(r["category"]).strip()
+            if name and name not in known:
+                color = CATEGORY_FALLBACK_COLORS[
+                    len(names) % len(CATEGORY_FALLBACK_COLORS)]
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO categories"
+                    "(name, color, sort_order, created_at)"
+                    " VALUES (?,?,?,?)", (name, color, len(names), now))
+                names.append(name)
+                known.add(name)
 
     def close(self) -> None:
         if self.conn is not None:
@@ -715,6 +796,96 @@ class Store:
                   if occurs_on(ev, day)]
         result.sort(key=self._sort_key)
         return result
+
+    # -- 분류 ---------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_category(row: sqlite3.Row) -> Category:
+        return Category(
+            id=row["id"], name=row["name"], color=row["color"] or "",
+            sort_order=row["sort_order"] or 0)
+
+    def list_categories(self) -> list[Category]:
+        """분류 목록 (정해진 순서)."""
+        rows = self.conn.execute(
+            "SELECT * FROM categories ORDER BY sort_order, id").fetchall()
+        return [self._row_to_category(r) for r in rows]
+
+    def get_category(self, category_id: int) -> Optional[Category]:
+        row = self.conn.execute(
+            "SELECT * FROM categories WHERE id=?", (category_id,)).fetchone()
+        return self._row_to_category(row) if row else None
+
+    def get_category_by_name(self, name: str) -> Optional[Category]:
+        row = self.conn.execute(
+            "SELECT * FROM categories WHERE name=?",
+            (str(name or "").strip(),)).fetchone()
+        return self._row_to_category(row) if row else None
+
+    def category_colors(self) -> dict[str, str]:
+        """분류 이름 -> 색상 맵."""
+        return {c.name: c.color for c in self.list_categories()}
+
+    def add_category(self, name: str, color: str = "") -> int:
+        """새 분류를 추가하고 id를 돌려준다. 이름이 비거나 겹치면 ValueError."""
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("분류 이름을 입력하세요.")
+        if self.get_category_by_name(name) is not None:
+            raise ValueError(f"이미 있는 분류입니다: {name}")
+        count = self.conn.execute(
+            "SELECT COUNT(*) FROM categories").fetchone()[0]
+        if not color:
+            color = CATEGORY_FALLBACK_COLORS[
+                count % len(CATEGORY_FALLBACK_COLORS)]
+        cur = self.conn.execute(
+            "INSERT INTO categories(name, color, sort_order, created_at)"
+            " VALUES (?,?,?,?)",
+            (name, color, count, _fmt_dt(datetime.now())))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_category(self, category_id: int,
+                        name: Optional[str] = None,
+                        color: Optional[str] = None) -> None:
+        """분류 이름·색을 바꾼다. 이름을 바꾸면 그 분류를 쓰던 일정에도
+        새 이름을 반영한다."""
+        cat = self.get_category(category_id)
+        if cat is None:
+            return
+        new_name = cat.name if name is None else str(name).strip()
+        new_color = cat.color if color is None else str(color).strip()
+        if not new_name:
+            raise ValueError("분류 이름을 입력하세요.")
+        if new_name != cat.name:
+            other = self.get_category_by_name(new_name)
+            if other is not None and other.id != category_id:
+                raise ValueError(f"이미 있는 분류입니다: {new_name}")
+            self.conn.execute(
+                "UPDATE events SET category=? WHERE category=?",
+                (new_name, cat.name))
+        self.conn.execute(
+            "UPDATE categories SET name=?, color=? WHERE id=?",
+            (new_name, new_color, category_id))
+        self.conn.commit()
+
+    def set_category_color(self, category_id: int, color: str) -> None:
+        self.conn.execute(
+            "UPDATE categories SET color=? WHERE id=?",
+            (str(color or "").strip(), category_id))
+        self.conn.commit()
+
+    def delete_category(self, category_id: int) -> None:
+        """분류를 지운다. 이 분류를 쓰던 일정은 분류만 비우고
+        일정·색은 그대로 둔다."""
+        cat = self.get_category(category_id)
+        if cat is None:
+            return
+        self.conn.execute(
+            "UPDATE events SET category='' WHERE category=?", (cat.name,))
+        self.conn.execute(
+            "DELETE FROM categories WHERE id=?", (category_id,))
+        self.conn.commit()
 
     # -- 백업 -----------------------------------------------------------------
 

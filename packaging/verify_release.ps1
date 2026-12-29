@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$SetupExe,
-    [string]$Version = "1.1.0"
+    [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
