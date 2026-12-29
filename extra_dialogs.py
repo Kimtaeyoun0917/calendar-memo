@@ -488,6 +488,8 @@ class SettingsDialog(QDialog):
                    self.default_repeat_combo.currentData())
         s.setValue("repeat_enabled",
                    self.default_repeat_combo.currentData() != "none")
+        # 설정에서 고른 기본 반복이 저장된 상세 규칙보다 우선한다.
+        s.remove("default_repeat_rule")
         s.setValue("default_alarm_offset",
                    self.default_alarm_offset_combo.currentData())
         s.setValue("hour_format",
