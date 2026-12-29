@@ -217,8 +217,15 @@ class SettingsDialog(QDialog):
                            ("격주", "biweekly"), ("매월", "monthly"),
                            ("매년", "yearly")]:
             self.default_repeat_combo.addItem(label, key)
-        current_repeat = self.settings.value(
-            "default_repeat", "daily", type=str)
+        # 반복 사용 여부가 저장돼 있으면 그 선택을 우선한다.
+        # 저장된 선택이 없으면 기본은 '반복 없음'이다.
+        if self.settings.contains("repeat_enabled"):
+            current_repeat = (
+                self.settings.value("default_repeat", "daily", type=str)
+                if self.settings.value(
+                    "repeat_enabled", False, type=bool) else "none")
+        else:
+            current_repeat = "none"
         for i in range(self.default_repeat_combo.count()):
             if self.default_repeat_combo.itemData(i) == current_repeat:
                 self.default_repeat_combo.setCurrentIndex(i)
@@ -239,6 +246,15 @@ class SettingsDialog(QDialog):
                     == current_offset):
                 self.default_alarm_offset_combo.setCurrentIndex(i)
         form.addRow("기본 알람 시점", self.default_alarm_offset_combo)
+        self.hour_format_combo = QComboBox()
+        self.hour_format_combo.addItem("24시간제", 24)
+        self.hour_format_combo.addItem("12시간제 (오전/오후)", 12)
+        current_format = self.settings.value(
+            "hour_format", 24, type=int)
+        for i in range(self.hour_format_combo.count()):
+            if self.hour_format_combo.itemData(i) == current_format:
+                self.hour_format_combo.setCurrentIndex(i)
+        form.addRow("시간 표시", self.hour_format_combo)
         form.addRow("", _hint(
             "새 일정 시작 시간은 현재 시간 +10분, 알람은 위 시점이 "
             "기본입니다. 일정 추가 창의 반복·알람 영역에서 "
@@ -470,8 +486,12 @@ class SettingsDialog(QDialog):
                    self.weather_city_edit.text().strip() or "대전")
         s.setValue("default_repeat",
                    self.default_repeat_combo.currentData())
+        s.setValue("repeat_enabled",
+                   self.default_repeat_combo.currentData() != "none")
         s.setValue("default_alarm_offset",
                    self.default_alarm_offset_combo.currentData())
+        s.setValue("hour_format",
+                   self.hour_format_combo.currentData())
         s.setValue("right_click_action",
                    self.right_click_combo.currentData())
         s.setValue("mini_position_mode",

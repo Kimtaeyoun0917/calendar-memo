@@ -68,7 +68,7 @@ def main():
     from extra_dialogs import SearchDialog, SettingsDialog, TrashDialog
     import main as main_module
     from main import GripSplitterHandle, MainWindow
-    from time_picker import TimePicker
+    from time_picker import TimePicker, format_time_text, parse_time_text
 
     # 모달 박스는 자동 응답 (질문=예, 안내/경고=확인)
     QMessageBox.question = staticmethod(
@@ -699,6 +699,8 @@ def main():
     print("[반복·알람 UI 전수]")
     dlg = EventDialog(store, today, parent=win, settings=win.settings)
     dlg.show()
+    dlg.repeat_on_radio.setChecked(True)
+    app.processEvents()
     for i in range(dlg.repeat_preset.count()):
         dlg.repeat_preset.setCurrentIndex(i)
         app.processEvents()
@@ -1269,7 +1271,75 @@ def main():
           and win._last_seen_date == today)
 
     print("[반복·알람 통합 영역과 기본값]")
-    # 기본 세팅: 반복 매일(기존 설정), 알람 켜짐 + 시작 정시
+    # 저장된 반복 선택이 없으면 기본은 '반복 없음'
+    win.settings.remove("repeat_enabled")
+    win.settings.remove("default_repeat_rule")
+    win.settings.setValue("default_repeat", "daily")
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("새 일정 반복 기본값은 반복 없음",
+          dlg.repeat_none_radio.isChecked()
+          and not dlg.repeat_on_radio.isChecked()
+          and dlg._build_rule() is None
+          and not dlg.repeat_detail.isVisible())
+    dlg.close()
+    # 반복을 체크해 저장하면 다음 새 일정에도 유지된다
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.memo_edit.setPlainText("반복 유지 테스트")
+    dlg.repeat_on_radio.setChecked(True)
+    dlg._set_preset("weekly")
+    dlg._on_preset_changed()
+    app.processEvents()
+    dlg._on_save()
+    app.processEvents()
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("반복 체크 후 저장하면 다음 새 일정에 유지",
+          dlg.repeat_on_radio.isChecked()
+          and dlg._build_rule() is not None
+          and dlg._build_rule()["freq"] == "weekly")
+    # 반복 없음을 다시 고르면 그 상태도 유지된다
+    dlg.memo_edit.setPlainText("반복 없음 유지 테스트")
+    dlg.repeat_none_radio.setChecked(True)
+    app.processEvents()
+    dlg._on_save()
+    app.processEvents()
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("반복 없음 재선택 후에도 유지",
+          dlg.repeat_none_radio.isChecked()
+          and dlg._build_rule() is None)
+    dlg.close()
+    # 기존 반복 일정 편집 시 실제 상태 표시, 기본값은 안 바뀜
+    _rep_ev = Event(
+        id=None, title="기존 반복 표시", memo="기존 반복 표시",
+        date=today,
+        start_time=time(9, 0), end_time=time(10, 0),
+        repeat_rule={"freq": "monthly", "interval": 1,
+                     "weekdays": [today.weekday()],
+                     "monthly_mode": "date", "nth": 1,
+                     "weekday": today.weekday(),
+                     "end_type": "never", "until": None,
+                     "count": None})
+    _rep_ev_id = store.add_event(_rep_ev)
+    dlg = EventDialog(store, today, event=store.get_event(_rep_ev_id),
+                      parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("기존 반복 일정 편집 시 반복 표시",
+          dlg.repeat_on_radio.isChecked()
+          and dlg._build_rule()["freq"] == "monthly")
+    dlg._on_save()
+    app.processEvents()
+    check("기존 일정 편집이 새 일정 기본값을 바꾸지 않음",
+          win.settings.value("repeat_enabled", True, type=bool)
+          is False)
+    # 기본 세팅: 반복 매일(저장된 선택), 알람 켜짐 + 시작 정시
+    win.settings.setValue("repeat_enabled", True)
+    win.settings.remove("default_repeat_rule")
     win.settings.setValue("default_repeat", "daily")
     win.settings.setValue("alarm_default_on", True)
     win.settings.remove("default_alarm_offset")
@@ -1304,6 +1374,57 @@ def main():
           "알람 없음" in dlg.repeat_alarm_summary.text())
     dlg.close()
 
+    print("[시간 전체 선택과 12/24시간제]")
+    check("12시간제 표시·파싱 경계 (오전/오후 12시)",
+          format_time_text(0, 5, 12) == "오전 12:05"
+          and format_time_text(12, 5, 12) == "오후 12:05"
+          and parse_time_text("오전 12:30", 12) == time(0, 30)
+          and parse_time_text("오후 12:30", 12) == time(12, 30)
+          and parse_time_text("오후 2시 30분", 12) == time(14, 30)
+          and parse_time_text("2:30", 12, current_hour=14)
+          == time(14, 30))
+    win.settings.remove("hour_format")
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("시간제 기본값 24시간제",
+          dlg.hour_format_combo.currentData() == 24
+          and dlg.start_picker.hour_format == 24)
+    from PyQt6.QtCore import QPointF as _QPF
+    from PyQt6.QtGui import QMouseEvent as _QME
+    _line = getattr(dlg.start_picker.edit, "lineEdit", None)
+    _line = _line() if callable(_line) else dlg.start_picker.edit
+    app.sendEvent(dlg.start_picker.edit, _QME(
+        _QME.Type.MouseButtonPress, _QPF(5, 5),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+    check("시간 칸 클릭 시 전체 선택",
+          _line.selectedText() == _line.text() and _line.text())
+    for i in range(dlg.hour_format_combo.count()):
+        if dlg.hour_format_combo.itemData(i) == 12:
+            dlg.hour_format_combo.setCurrentIndex(i)
+    app.processEvents()
+    check("12시간제 전환이 모든 시간 칸에 적용·저장",
+          dlg.start_picker.hour_format == 12
+          and dlg.end_picker.hour_format == 12
+          and dlg.alarm_time_picker.hour_format == 12
+          and win.settings.value("hour_format", 24, type=int) == 12)
+    dlg.close()
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    dlg.show()
+    app.processEvents()
+    check("12시간제 설정이 다음 창에도 유지",
+          dlg.hour_format_combo.currentData() == 12
+          and dlg.start_picker.hour_format == 12)
+    dlg.hour_format_combo.setCurrentIndex(0)
+    app.processEvents()
+    dlg.close()
+    dlg = EventDialog(store, today, parent=win, settings=win.settings)
+    check("24시간제 재선택도 유지",
+          dlg.hour_format_combo.currentData() == 24)
+    dlg.close()
+
     print("[설정 기본값이 새 일정에 반영]")
     sdlg = SettingsDialog(win.settings, parent=win)
     sdlg.show()
@@ -1333,6 +1454,7 @@ def main():
           and "30분 전 알람" in dlg.repeat_alarm_summary.text())
     dlg.close()
     # 이후 시나리오를 위해 기본값 복원
+    win.settings.setValue("repeat_enabled", True)
     win.settings.setValue("default_repeat", "daily")
     win.settings.setValue("default_alarm_offset", 0)
 

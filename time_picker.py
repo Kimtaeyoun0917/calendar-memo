@@ -11,7 +11,7 @@ import re
 from datetime import time as dtime
 from typing import Optional
 
-from PyQt6.QtCore import QTime, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QTime, QTimer, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QGridLayout,
@@ -22,6 +22,16 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+def format_time_text(hour: int, minute: int,
+                     hour_format: int = 24) -> str:
+    """시간을 표시 문자열로. 12시간제는 오전/오후를 붙인다."""
+    if hour_format == 12:
+        meridiem = "오전" if hour < 12 else "오후"
+        hour12 = hour % 12 or 12
+        return f"{meridiem} {hour12}:{minute:02d}"
+    return f"{hour:02d}:{minute:02d}"
+
 
 _COLON_RE = re.compile(r"^(\d{1,2})\s*:\s*(\d{1,2})$")
 _KOREAN_RE = re.compile(r"^(\d{1,2})\s*시\s*(?:(\d{1,2})\s*분?)?$")
@@ -35,7 +45,9 @@ _MERIDIEM_LABELS = (
 )
 
 
-def parse_time_text(text: str) -> Optional[dtime]:
+def parse_time_text(text: str, hour_format: int = 24,
+                    current_hour: Optional[int] = None
+                    ) -> Optional[dtime]:
     """사람이 타이핑한 시간 문자열을 time으로 바꾼다. 못 읽으면 None.
 
     받아들이는 예: 09:30 / 9:30 / 1430 / 930 / 14 / 9 / 14시 30분 /
@@ -85,6 +97,9 @@ def parse_time_text(text: str) -> Optional[dtime]:
     if hour is None or minute is None:
         return None
 
+    if meridiem is None and hour_format == 12 and 1 <= hour <= 12:
+        # 12시간제에서 오전/오후 없이 적으면 현재 칸의 오전/오후 유지
+        meridiem = "pm" if (current_hour or 0) >= 12 else "am"
     if meridiem == "pm":
         if not 1 <= hour <= 12:
             return None
@@ -109,10 +124,12 @@ class _TimePopup(QWidget):
 
     picked = pyqtSignal(QTime)
 
-    def __init__(self, current: QTime, parent=None):
+    def __init__(self, current: QTime, parent=None,
+                 hour_format: int = 24):
         super().__init__(parent, Qt.WindowType.Popup)
         self._hour = current.hour()
         self._minute = current.minute()
+        self._hour_format = 12 if hour_format == 12 else 24
 
         app = QApplication.instance()
         font_pt = app.font().pointSize() if app is not None else 10
@@ -203,7 +220,8 @@ class _TimePopup(QWidget):
         self._sync()
 
     def _sync(self) -> None:
-        self.preview.setText(f"{self._hour:02d}:{self._minute:02d}")
+        self.preview.setText(format_time_text(
+            self._hour, self._minute, self._hour_format))
         for hour, btn in enumerate(self._hour_buttons):
             btn.setChecked(hour == self._hour)
             btn.setStyleSheet(
@@ -226,7 +244,8 @@ class TimePicker(QWidget):
 
     timeChanged = pyqtSignal(QTime)  # noqa: N815 (Qt 스타일)
 
-    def __init__(self, value: dtime | QTime | None = None, parent=None):
+    def __init__(self, value: dtime | QTime | None = None, parent=None,
+                 hour_format: int = 24):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -235,14 +254,19 @@ class TimePicker(QWidget):
         self._hour = 0
         self._minute = 0
         self._setting = False
+        self._hour_format = 12 if hour_format == 12 else 24
 
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("HH:MM")
         self.edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.edit.setMaximumWidth(88)
+        self.edit.setMaximumWidth(
+            112 if self._hour_format == 12 else 88)
         self.edit.setToolTip(
-            "시간을 직접 입력하세요 (예: 09:30, 1430).\n"
+            "시간을 직접 입력하세요 (예: 09:30, 1430, 오후 2:30).\n"
+            "클릭하면 전체가 선택되어 바로 덮어쓸 수 있습니다.\n"
             "🕐 버튼으로 시·분을 고를 수도 있습니다.")
+        # 클릭하면 전체가 선택되어 바로 덮어쓸 수 있게 한다.
+        self.edit.installEventFilter(self)
         layout.addWidget(self.edit)
 
         self.pick_button = QPushButton("🕐")
@@ -258,6 +282,24 @@ class TimePicker(QWidget):
         self.edit.textChanged.connect(self._on_text_changed)
         self.edit.editingFinished.connect(self._on_editing_finished)
         self._popup = None
+
+    @property
+    def hour_format(self) -> int:
+        return self._hour_format
+
+    def set_hour_format(self, hour_format: int) -> None:
+        """24시간제/12시간제 표시를 바꾼다. 시간 값은 그대로다."""
+        self._hour_format = 12 if hour_format == 12 else 24
+        self.edit.setMaximumWidth(
+            112 if self._hour_format == 12 else 88)
+        self._apply_value(dtime(self._hour, self._minute), emit=False)
+
+    def eventFilter(self, watched, event):  # noqa: N802 (Qt 이름)
+        if watched is self.edit and event.type() in (
+                QEvent.Type.MouseButtonPress, QEvent.Type.FocusIn):
+            # 클릭 위치에 커서가 놓인 뒤 전체를 선택한다(Ctrl+A처럼).
+            QTimer.singleShot(0, self.edit.selectAll)
+        return super().eventFilter(watched, event)
 
     def time(self) -> QTime:
         return QTime(self._hour, self._minute)
@@ -279,7 +321,7 @@ class TimePicker(QWidget):
         changed = (hour, minute) != (self._hour, self._minute)
         self._hour, self._minute = hour, minute
         if update_text:
-            text = f"{hour:02d}:{minute:02d}"
+            text = format_time_text(hour, minute, self._hour_format)
             if self.edit.text() != text:
                 self._setting = True
                 self.edit.setText(text)
@@ -290,15 +332,16 @@ class TimePicker(QWidget):
     def _on_text_changed(self, text: str) -> None:
         if self._setting:
             return
-        parsed = parse_time_text(text)
+        parsed = parse_time_text(text, self._hour_format, self._hour)
         if parsed is None:
             return
         # 입력 중에는 사용자가 쓴 글자(예: "1430")를 그대로 두고
-        # 시간 값만 바꾼다. 칸을 벗어나면 "HH:MM"으로 정리된다.
+        # 시간 값만 바꾼다. 칸을 벗어나면 표시 형식으로 정리된다.
         self._apply_value(parsed, emit=True, update_text=False)
 
     def _on_editing_finished(self) -> None:
-        parsed = parse_time_text(self.edit.text())
+        parsed = parse_time_text(
+            self.edit.text(), self._hour_format, self._hour)
         if parsed is None:
             # 잘못 적었으면 마지막으로 유효했던 시간으로 되돌린다.
             self._apply_value(dtime(self._hour, self._minute), emit=False)
@@ -315,7 +358,8 @@ class TimePicker(QWidget):
         self.pick_button.setEnabled(enabled)
 
     def _open_popup(self) -> None:
-        self._popup = _TimePopup(self.time(), parent=self)
+        self._popup = _TimePopup(self.time(), parent=self,
+                                 hour_format=self._hour_format)
         self._popup.picked.connect(self.set_time)
         pos = self.mapToGlobal(self.rect().bottomLeft())
         self._popup.move(pos)

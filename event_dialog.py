@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -25,6 +26,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -223,12 +225,25 @@ class EventDialog(QDialog):
             end_value = start_value
 
         time_row = QHBoxLayout()
-        self.start_picker = TimePicker(start_value)
-        self.end_picker = TimePicker(end_value)
+        self._hour_format = self._saved_hour_format()
+        self.start_picker = TimePicker(
+            start_value, hour_format=self._hour_format)
+        self.end_picker = TimePicker(
+            end_value, hour_format=self._hour_format)
         self.start_picker.timeChanged.connect(self._on_start_changed)
         time_row.addWidget(self.start_picker)
         time_row.addWidget(QLabel("~"))
         time_row.addWidget(self.end_picker)
+        # 24시간제(기본)/12시간제 선택. 고른 값은 저장되어 유지된다.
+        self.hour_format_combo = QComboBox()
+        self.hour_format_combo.addItem("24시간제", 24)
+        self.hour_format_combo.addItem("12시간제", 12)
+        self._set_combo_data(self.hour_format_combo, self._hour_format)
+        self.hour_format_combo.setToolTip(
+            "시간 표시 방식 (선택하면 다음에도 유지됩니다)")
+        self.hour_format_combo.currentIndexChanged.connect(
+            self._on_hour_format_changed)
+        time_row.addWidget(self.hour_format_combo)
         time_row.addStretch(1)
         form.addRow("시간", time_row)
         self.all_day_check.toggled.connect(self._sync_time_enabled)
@@ -313,6 +328,24 @@ class EventDialog(QDialog):
             return self.settings.value(key, default, type=bool)
         return self.settings.value(key, default, type=type(default))
 
+    def _saved_hour_format(self) -> int:
+        """저장된 시간제 (기본 24시간제)."""
+        try:
+            value = int(self._opt("hour_format", 24))
+        except (TypeError, ValueError):
+            value = 24
+        return 12 if value == 12 else 24
+
+    def _on_hour_format_changed(self, *_args) -> None:
+        self._hour_format = self.hour_format_combo.currentData()
+        for picker in (self.start_picker, self.end_picker,
+                       getattr(self, "alarm_time_picker", None)):
+            if picker is not None:
+                picker.set_hour_format(self._hour_format)
+        if self.settings is not None:
+            self.settings.setValue("hour_format", self._hour_format)
+            self.settings.sync()
+
     # -- 반복·알람 통합 UI ------------------------------------------------------
 
     def _build_repeat_alarm_group(self, chosen: date) -> QWidget:
@@ -341,6 +374,8 @@ class EventDialog(QDialog):
 
         # 무엇이 바뀌든 요약 문장을 바로 갱신한다.
         update = self._update_repeat_alarm_summary
+        self.repeat_none_radio.toggled.connect(update)
+        self.repeat_on_radio.toggled.connect(update)
         self.repeat_preset.currentIndexChanged.connect(update)
         self.freq_combo.currentIndexChanged.connect(update)
         self.interval_spin.valueChanged.connect(update)
@@ -428,7 +463,10 @@ class EventDialog(QDialog):
         return f"{when} 한 번 알람"
 
     def _update_repeat_alarm_summary(self, *_args) -> None:
-        if not hasattr(self, "repeat_alarm_summary"):
+        # 반복 영역이 알람 영역보다 먼저 만들어지므로, 알람
+        # 위젯이 아직 없을 때는 요약을 건너뛴다.
+        if not hasattr(self, "repeat_alarm_summary") \
+                or not hasattr(self, "alarm_check"):
             return
         self.repeat_alarm_summary.setText(
             f"🔁 {self._repeat_summary_text()}"
@@ -451,13 +489,30 @@ class EventDialog(QDialog):
         heading = QLabel("<b>🔁 반복</b>")
         layout.addWidget(heading)
 
+        # 반복 사용 여부 체크란 (라디오). 기본은 '반복 없음'이며,
+        # 새 일정에서 고른 선택은 저장되어 다음 새 일정에도 유지된다.
+        radio_row = QHBoxLayout()
+        self.repeat_none_radio = QRadioButton("반복 없음")
+        self.repeat_on_radio = QRadioButton("반복")
+        self.repeat_none_radio.setChecked(True)
+        self._repeat_radio_group = QButtonGroup(self)
+        self._repeat_radio_group.addButton(self.repeat_none_radio)
+        self._repeat_radio_group.addButton(self.repeat_on_radio)
+        radio_row.addWidget(self.repeat_none_radio)
+        radio_row.addWidget(self.repeat_on_radio)
+        radio_row.addStretch(1)
+        layout.addLayout(radio_row)
+
         preset_row = QHBoxLayout()
         self.repeat_preset = QComboBox()
         for label, key in REPEAT_PRESETS:
-            self.repeat_preset.addItem(label, key)
+            if key != "none":
+                self.repeat_preset.addItem(label, key)
         preset_row.addWidget(self.repeat_preset)
         preset_row.addStretch(1)
-        layout.addLayout(preset_row)
+        self.repeat_preset_row = QWidget()
+        self.repeat_preset_row.setLayout(preset_row)
+        layout.addWidget(self.repeat_preset_row)
 
         self.repeat_detail = QWidget()
         detail = QFormLayout(self.repeat_detail)
@@ -532,6 +587,8 @@ class EventDialog(QDialog):
 
         layout.addWidget(self.repeat_detail)
 
+        self.repeat_on_radio.toggled.connect(
+            self._on_repeat_toggled)
         self.repeat_preset.currentIndexChanged.connect(
             self._on_preset_changed)
         self.freq_combo.currentIndexChanged.connect(
@@ -561,36 +618,105 @@ class EventDialog(QDialog):
                         if event.repeat_until else None,
                         "count": None}
         if rule:
+            # 기존 반복 일정: 실제 반복 상태를 표시한다.
             self._set_preset("custom")
             self._apply_rule_to_detail(rule, chosen)
         elif event is None:
-            # 새 일정 기본 반복 (설정에서 변경 가능, 기본 매일)
-            default = self._opt("default_repeat", "daily")
-            self._set_preset(default if default in
-                             dict(REPEAT_PRESETS).values() else "daily")
-            self._on_preset_changed()
+            # 새 일정: 저장된 반복 선택을 따른다. 저장된 선택이
+            # 없으면 기본은 '반복 없음'이다.
+            if self._opt("repeat_enabled", False):
+                saved_rule = self._saved_repeat_rule()
+                if saved_rule:
+                    self._set_preset("custom")
+                    self._apply_rule_to_detail(saved_rule, chosen)
+                else:
+                    default = self._opt("default_repeat", "daily")
+                    if default not in dict(REPEAT_PRESETS).values() \
+                            or default == "none":
+                        default = "daily"
+                    self._set_preset(default)
+                    self._on_preset_changed()
+            else:
+                self._set_preset("none")
+                self._on_preset_changed()
         else:
             self._set_preset("none")
             self._on_preset_changed()
 
+    def _saved_repeat_rule(self) -> Optional[dict]:
+        """저장된 반복 상세 설정 (없거나 깨졌으면 None)."""
+        raw = self._opt("default_repeat_rule", "")
+        if not raw:
+            return None
+        try:
+            rule = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return rule if isinstance(rule, dict) and rule.get("freq") \
+            else None
+
+    def _persist_repeat_choice(self) -> None:
+        """새 일정에서 고른 반복 선택을 다음 새 일정용으로 저장한다."""
+        if self.settings is None or self.event is not None:
+            return
+        enabled = self.repeat_on_radio.isChecked()
+        self.settings.setValue("repeat_enabled", enabled)
+        if enabled:
+            self.settings.setValue(
+                "default_repeat", self.repeat_preset.currentData())
+            rule = self._build_rule()
+            if rule:
+                self.settings.setValue(
+                    "default_repeat_rule",
+                    json.dumps(rule, ensure_ascii=False))
+        else:
+            self.settings.setValue("default_repeat", "none")
+        self.settings.sync()
+
     def _set_preset(self, key: str) -> None:
-        for i in range(self.repeat_preset.count()):
-            if self.repeat_preset.itemData(i) == key:
-                self._programmatic = True
-                self.repeat_preset.setCurrentIndex(i)
-                self._programmatic = False
-                return
+        self._programmatic = True
+        if key == "none":
+            self.repeat_none_radio.setChecked(True)
+        else:
+            self.repeat_on_radio.setChecked(True)
+            for i in range(self.repeat_preset.count()):
+                if self.repeat_preset.itemData(i) == key:
+                    self.repeat_preset.setCurrentIndex(i)
+                    break
+        self._programmatic = False
+        self._sync_repeat_visibility()
 
     def _preset_key(self) -> str:
+        if not self.repeat_on_radio.isChecked():
+            return "none"
         return self.repeat_preset.currentData()
+
+    def _sync_repeat_visibility(self) -> None:
+        enabled = self.repeat_on_radio.isChecked()
+        self.repeat_preset_row.setVisible(enabled)
+        self.repeat_detail.setVisible(enabled)
+
+    def _on_repeat_toggled(self, checked: bool) -> None:
+        self._sync_repeat_visibility()
+        if checked and not self._programmatic:
+            # 반복을 다시 켜면 마지막 반복 설정을 되살린다.
+            saved_rule = self._saved_repeat_rule() \
+                if self.event is None else None
+            if saved_rule:
+                self._set_preset("custom")
+                self._apply_rule_to_detail(
+                    saved_rule, self._chosen_date())
+            else:
+                self._on_preset_changed()
+        self._update_repeat_alarm_summary()
 
     def _on_preset_changed(self, *_args) -> None:
         key = self._preset_key()
         chosen = self._chosen_date()
         if key == "none":
-            self.repeat_detail.hide()
+            self._sync_repeat_visibility()
             return
-        self.repeat_detail.show()
+        self._sync_repeat_visibility()
         if key == "custom" or self._programmatic:
             self._sync_repeat_detail()
             return
@@ -606,7 +732,7 @@ class EventDialog(QDialog):
         self._sync_repeat_detail()
 
     def _apply_rule_to_detail(self, rule: dict, chosen: date) -> None:
-        self.repeat_detail.show()
+        self._sync_repeat_visibility()
         self._set_combo_data(self.freq_combo, rule.get("freq", "daily"))
         self.interval_spin.setValue(int(rule.get("interval") or 1))
         weekdays = rule.get("weekdays") or [chosen.weekday()]
@@ -708,7 +834,8 @@ class EventDialog(QDialog):
         self.absolute_widget = QWidget()
         abs_form = QFormLayout(self.absolute_widget)
         abs_form.setContentsMargins(0, 0, 0, 0)
-        self.alarm_time_picker = TimePicker(default_start_time())
+        self.alarm_time_picker = TimePicker(
+            default_start_time(), hour_format=self._hour_format)
         self.alarm_time_picker.timeChanged.connect(
             lambda _t: setattr(self, "_alarm_touched", True)
             if not self._programmatic else None)
@@ -1285,4 +1412,6 @@ class EventDialog(QDialog):
         )
         self.result_alarms = alarms
         self.result_alarm = alarms[0] if alarms else None
+        # 새 일정에서 고른 반복 선택은 다음 새 일정에도 유지한다.
+        self._persist_repeat_choice()
         self.accept()
