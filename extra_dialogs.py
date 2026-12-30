@@ -332,6 +332,12 @@ class SettingsDialog(QDialog):
         self.tray_check = self._check(
             "창을 닫으면 트레이로 최소화", "minimize_to_tray", True)
         form.addRow("", self.tray_check)
+        self.esc_to_tray_check = self._check(
+            "Esc 키로 트레이로 숨기기", "esc_to_tray", True)
+        self.esc_to_tray_check.setToolTip(
+            "달력 창에서 Esc 키를 누르면 트레이로 숨깁니다. "
+            "일정 추가·설정 같은 대화상자에서는 평소처럼 Esc로 창을 닫습니다.")
+        form.addRow("", self.esc_to_tray_check)
         self.mini_top_check = self._check(
             "미니 달력 항상 위에 표시", "mini_always_top", True)
         form.addRow("", self.mini_top_check)
@@ -656,7 +662,8 @@ class SettingsDialog(QDialog):
         s.setValue("hotkey_main", self._hotkey_text(self.hotkey_main_edit))
         s.setValue("hotkey_mini", self._hotkey_text(self.hotkey_mini_edit))
         s.setValue("autostart", self.autostart_check.isChecked())
-        for check in (self.tray_check, self.mini_top_check,
+        for check in (self.tray_check, self.esc_to_tray_check,
+                      self.mini_top_check,
                       self.snap_check, self.korean_ime_check,
                       self.show_count_check, self.weather_check,
                       self.natural_check, self.alarm_default_check,

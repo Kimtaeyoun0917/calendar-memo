@@ -701,6 +701,13 @@ def main():
     dlg.show()
     dlg.repeat_on_radio.setChecked(True)
     app.processEvents()
+    assert "매일 반복" in dlg.repeat_alarm_summary.text()
+    dlg.repeat_none_radio.setChecked(True)
+    app.processEvents()
+    assert "반복 없음" in dlg.repeat_alarm_summary.text()
+    check("반복 없음/반복 전환 시 요약 배지 즉시 갱신", True)
+    dlg.repeat_on_radio.setChecked(True)
+    app.processEvents()
     for i in range(dlg.repeat_preset.count()):
         dlg.repeat_preset.setCurrentIndex(i)
         app.processEvents()
@@ -2264,6 +2271,155 @@ def main():
           len(store.list_all_events()) == _before_cancel_count
           and win._event_dialog is None)
     win.mini.hide()
+    app.processEvents()
+
+    print("[체크박스·라디오 표시자 렌더링]")
+    from PyQt6.QtGui import QImage as _QImage
+    from PyQt6.QtWidgets import (
+        QCheckBox as _QCheckBox,
+        QRadioButton as _QRadioButton,
+        QVBoxLayout as _QVBoxLayout,
+        QWidget as _QWidget,
+    )
+    from theme import apply_theme as _apply_theme
+
+    def _lum(color):
+        return (color.red() * 299 + color.green() * 587
+                + color.blue() * 114) // 1000
+
+    def _indicator_stats(widget):
+        img = widget.grab().toImage().convertToFormat(
+            _QImage.Format.Format_RGB32)
+        dpr = img.devicePixelRatio()
+        pw = int(round(img.width() / dpr))
+        ph = int(round(img.height() / dpr))
+        cx = int(round(9 * dpr))
+        cy = int(round((ph / 2) * dpr))
+        dark = 0
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                c = img.pixelColor(cx + int(dx * dpr),
+                                   cy + int(dy * dpr))
+                if _lum(c) < 120:
+                    dark += 1
+        center = img.pixelColor(cx, cy)
+        colors = []
+        for y in range(ph):
+            for x in range(min(pw, 22)):
+                colors.append(img.pixelColor(x, y).rgb())
+        return dark, _lum(center), colors
+
+    for _mode in ("light", "dark"):
+        _apply_theme(app, _mode, 10)
+        _box = _QWidget()
+        _lay = _QVBoxLayout(_box)
+        _cb_off = _QCheckBox("체크 안 함")
+        _cb_on = _QCheckBox("체크함")
+        _cb_on.setChecked(True)
+        _rb_off = _QRadioButton("라디오 안 함")
+        _rb_on = _QRadioButton("라디오 체크")
+        _rb_on.setChecked(True)
+        for _w in (_cb_off, _cb_on, _rb_off, _rb_on):
+            _lay.addWidget(_w)
+        _box.show()
+        app.processEvents()
+        _cb_off_dark, _, _cb_off_cols = _indicator_stats(_cb_off)
+        _cb_on_dark, _, _cb_on_cols = _indicator_stats(_cb_on)
+        _, _rb_off_l, _rb_off_cols = _indicator_stats(_rb_off)
+        _, _rb_on_l, _rb_on_cols = _indicator_stats(_rb_on)
+        _cb_diff = sum(1 for a, b in zip(_cb_off_cols, _cb_on_cols)
+                       if a != b)
+        _rb_diff = sum(1 for a, b in zip(_rb_off_cols, _rb_on_cols)
+                       if a != b)
+        if _mode == "light":
+            check("라이트: 체크된 체크박스 속이 진한 색으로 꽉 참",
+                  _cb_on_dark >= 40 and _cb_off_dark <= 2)
+            check("라이트: 체크된 라디오 가운데 점이 진하고,"
+                  " 체크/해제 차이가 뚜렷",
+                  _rb_on_l < 80 and _rb_off_l > 200 and _rb_diff > 50)
+        else:
+            def _blue_count(cols):
+                return sum(
+                    1 for rgb in cols
+                    if (rgb & 255) > 150
+                    and (rgb & 255) > ((rgb >> 16) & 255) + 40)
+            check("다크: 체크된 체크박스가 강조색으로 꽉 차고"
+                  " 체크/해제 차이가 뚜렷",
+                  _cb_diff > 100
+                  and _blue_count(_cb_on_cols) > 30
+                  and _blue_count(_cb_off_cols) == 0)
+            check("다크: 체크된 라디오 점이 밝고 뚜렷",
+                  _rb_on_l > _rb_off_l + 30 and _rb_diff > 50)
+        _box.close()
+    # 이후 테스트를 위해 원래 라이트 테마로 되돌린다.
+    _apply_theme(app, "light", win.font_pt)
+    app.processEvents()
+
+    print("[Esc 키로 트레이로 숨기기]")
+    from PyQt6.QtTest import QTest as _EscQTest
+
+    class _FakeTray:
+        def __init__(self):
+            self.messages = []
+
+        def showMessage(self, *args):
+            self.messages.append(args)
+
+    win.settings.setValue("esc_to_tray", True)
+    check("esc_to_tray 기본값 True·설정 항목 존재",
+          win.settings.value("esc_to_tray", True, type=bool) is True
+          and hasattr(win, "esc_tray_action")
+          and win.esc_tray_action.isCheckable())
+    _real_tray = win.tray
+    win.tray = _FakeTray()
+    win.show()
+    app.processEvents()
+    _EscQTest.keyClick(win, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("Esc → 메인 창이 트레이로 숨겨짐(앱 종료 아님)",
+          not win.isVisible() and len(win.tray.messages) >= 1
+          and _QApp.instance() is app)
+
+    win.show()
+    app.processEvents()
+    win.settings.setValue("esc_to_tray", False)
+    _EscQTest.keyClick(win, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("esc_to_tray가 꺼져 있으면 Esc로 숨기지 않음",
+          win.isVisible())
+    win.settings.setValue("esc_to_tray", True)
+
+    _esc_dlg = EventDialog(store, today, parent=win,
+                           settings=win.settings)
+    _esc_dlg.show()
+    app.processEvents()
+    _EscQTest.keyClick(_esc_dlg, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("일정 추가 창에서 Esc → 그 창만 닫히고 메인 창은 그대로",
+          not _esc_dlg.isVisible() and win.isVisible())
+
+    win.tray = None
+    _EscQTest.keyClick(win, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("트레이가 없는 환경에서는 Esc로 숨기지 않음",
+          win.isVisible())
+    win.tray = _real_tray
+
+    _sd_esc = SettingsDialog(win.settings, parent=win,
+                             current_data_dir=str(store.data_dir),
+                             store=store)
+    _sd_esc.show()
+    app.processEvents()
+    check("설정 창에 'Esc 키로 트레이로 숨기기' 체크박스",
+          _sd_esc.esc_to_tray_check.text()
+          == "Esc 키로 트레이로 숨기기"
+          and _sd_esc.esc_to_tray_check.isChecked())
+    _sd_esc.esc_to_tray_check.setChecked(False)
+    _sd_esc._on_save()
+    app.processEvents()
+    check("설정 창 저장으로 esc_to_tray 끄기 저장",
+          win.settings.value("esc_to_tray", True, type=bool) is False)
+    win.settings.setValue("esc_to_tray", True)
     app.processEvents()
 
     print("[종료 경로]")

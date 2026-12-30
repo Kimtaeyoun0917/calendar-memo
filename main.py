@@ -34,6 +34,7 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QFileDialog,
     QFrame,
@@ -44,12 +45,14 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
     QSplitterHandle,
     QSystemTrayIcon,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -2039,6 +2042,8 @@ class MainWindow(QMainWindow):
             self.settings.value("font_pt", 10, type=int))
         self.tray_action.setChecked(
             self.settings.value("minimize_to_tray", True, type=bool))
+        self.esc_tray_action.setChecked(
+            self.settings.value("esc_to_tray", True, type=bool))
         self.mini.top_check.setChecked(
             self.settings.value("mini_always_top", True, type=bool))
         self.calendar.set_options(
@@ -2612,6 +2617,15 @@ class MainWindow(QMainWindow):
                 "minimize_to_tray", checked))
         menu.addAction(self.tray_action)
 
+        self.esc_tray_action = QAction("Esc 키로 트레이로 숨기기", self)
+        self.esc_tray_action.setCheckable(True)
+        self.esc_tray_action.setChecked(
+            self.settings.value("esc_to_tray", True, type=bool))
+        self.esc_tray_action.toggled.connect(
+            lambda checked: self.settings.setValue(
+                "esc_to_tray", checked))
+        menu.addAction(self.esc_tray_action)
+
     def _open_data_dir(self) -> None:
         from PyQt6.QtCore import QUrl
         from PyQt6.QtGui import QDesktopServices
@@ -2748,6 +2762,66 @@ class MainWindow(QMainWindow):
                     "⏰ 알람", event.title,
                     QSystemTrayIcon.MessageIcon.Information, 10_000))
 
+    def _hide_to_tray(self) -> bool:
+        """메인 창을 트레이로 숨긴다.
+
+        트레이 아이콘이 없는 환경(헤드리스·트레이 비활성화)에서는
+        창을 숨기면 다시 열 방법이 없으므로 숨기지 않고 False를
+        돌려준다. 숨긴 뒤에도 알람은 그대로 울린다.
+        """
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return False
+        self.hide()
+        run_guarded(
+            "트레이 실행 안내",
+            lambda: tray.showMessage(
+                "달력 메모",
+                "트레이에서 계속 실행 중입니다. 알람은 그대로 울립니다.",
+                QSystemTrayIcon.MessageIcon.Information, 3000))
+        return True
+
+    def _esc_to_tray_enabled(self) -> bool:
+        try:
+            return self.settings.value("esc_to_tray", True, type=bool)
+        except Exception:
+            log_exception("Esc 트레이 숨김 설정 읽기")
+            return True
+
+    def keyPressEvent(self, event):  # noqa: N802
+        # 메인 창에서 Esc를 누르면 설정이 켜져 있을 때 트레이로 숨긴다.
+        # 일정 추가·설정 같은 대화상자는 별도 창이라 여기로 오지 않고
+        # 평소처럼 Esc로 닫힌다. 텍스트 입력칸에 내용을 입력 중이면
+        # 첫 Esc는 입력칸 포커스만 풀고, 다음 Esc에 숨긴다.
+        if event.key() == Qt.Key.Key_Escape:
+            outcome = self._handle_escape_to_tray()
+            if outcome is not None:
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _handle_escape_to_tray(self) -> Optional[bool]:
+        """Esc 처리 결과. None이면 기본 동작, True면 처리함, False면 무시."""
+        if getattr(self, "tray", None) is None:
+            return None
+        if not self._esc_to_tray_enabled():
+            return None
+        focus = QApplication.focusWidget()
+        if focus is not None and focus is not self \
+                and self.isAncestorOf(focus):
+            has_text = False
+            if isinstance(focus, QLineEdit):
+                has_text = bool(focus.text())
+            elif isinstance(focus, (QPlainTextEdit, QTextEdit)):
+                has_text = bool(focus.toPlainText())
+            elif isinstance(focus, QAbstractSpinBox):
+                has_text = bool(focus.text())
+            if has_text:
+                focus.clearFocus()
+                return True
+        self._hide_to_tray()
+        return True
+
     def closeEvent(self, event):  # noqa: N802
         minimize = True
         try:
@@ -2758,13 +2832,7 @@ class MainWindow(QMainWindow):
         if (getattr(self, "tray", None) is not None and minimize
                 and not self._force_quit):
             event.ignore()
-            self.hide()
-            run_guarded(
-                "트레이 실행 안내",
-                lambda: self.tray.showMessage(
-                    "달력 메모",
-                    "트레이에서 계속 실행 중입니다. 알람은 그대로 울립니다.",
-                    QSystemTrayIcon.MessageIcon.Information, 3000))
+            self._hide_to_tray()
             return
         self._save_window_state()
         if hasattr(self, "mini"):

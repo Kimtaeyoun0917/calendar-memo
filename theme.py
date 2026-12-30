@@ -11,8 +11,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QGuiApplication, QPalette
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QPainter,
+    QPalette,
+    QPen,
+    QPolygonF,
+)
+from PyQt6.QtWidgets import QProxyStyle, QStyle
 
 BASE_FONT_PT = 10
 
@@ -91,10 +99,8 @@ DARK = Theme(
 )
 
 _current: Theme = LIGHT
-
-
-def current() -> Theme:
-    return _current
+_current_font_pt: int = BASE_FONT_PT
+_style_owner = None
 
 
 def resolve_dark(mode: str) -> bool:
@@ -226,8 +232,6 @@ def _stylesheet(theme: Theme, font_pt: int) -> str:
     QSplitter::handle:vertical {{ height: {scaled(12, font_pt)}px; }}
     QToolTip {{ background: {theme.surface}; color: {theme.text};
         border: 1px solid {theme.border}; }}
-    QCheckBox, QRadioButton {{ background: transparent;
-        spacing: {scaled(6, font_pt)}px; }}
     QCalendarWidget QWidget {{ background: {theme.surface};
         color: {theme.text}; }}
     QCalendarWidget QAbstractItemView {{ background: {theme.surface};
@@ -237,11 +241,222 @@ def _stylesheet(theme: Theme, font_pt: int) -> str:
     """
 
 
+class IndicatorProxyStyle(QProxyStyle):
+    """체크박스·라디오 버튼 표시자(indicator)를 직접 그리는 스타일.
+
+    윈도우 11 + PyQt6에서 앱 전체 스타일시트가 QCheckBox/QRadioButton의
+    표시자를 건드리면 네이티브 표시자가 깨져(체크된 라디오의 점이 사라지고
+    체크박스가 흐린 ✓만 보임) 렌더링이 망가진다. 여기서 표시자를
+    QPainter로 직접 그려 OS·테마·해상도에 상관없이 똑같이 보이게 한다.
+    외부 이미지 파일을 쓰지 않으므로 PyInstaller 실행 파일에서도 깨지지
+    않는다.
+    """
+
+    def pixelMetric(self, metric, option=None, widget=None):  # noqa: N802
+        pm = QStyle.PixelMetric
+        if metric in (pm.PM_IndicatorWidth, pm.PM_IndicatorHeight,
+                      pm.PM_ExclusiveIndicatorWidth,
+                      pm.PM_ExclusiveIndicatorHeight):
+            return scaled(17, _current_font_pt)
+        if metric in (pm.PM_CheckBoxLabelSpacing,
+                      pm.PM_RadioButtonLabelSpacing):
+            return scaled(7, _current_font_pt)
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None):  # noqa: N802
+        pe = QStyle.PrimitiveElement
+        if element == pe.PE_IndicatorCheckBox:
+            self._draw_check_box(option, painter)
+            return
+        if element == pe.PE_IndicatorRadioButton:
+            self._draw_radio_button(option, painter)
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+    # -- 도우미 -------------------------------------------------------------
+
+    @staticmethod
+    def _center_square(option) -> QRectF:
+        rect = QRectF(option.rect)
+        side = min(rect.width(), rect.height())
+        return QRectF(rect.center().x() - side / 2,
+                      rect.center().y() - side / 2, side, side)
+
+    @staticmethod
+    def _state(option) -> tuple[bool, bool, bool, bool, bool]:
+        st = QStyle.StateFlag
+        state = option.state
+        enabled = bool(state & st.State_Enabled)
+        hovered = bool(state & st.State_MouseOver)
+        checked = bool(state & st.State_On)
+        partial = bool(state & st.State_NoChange)
+        has_focus = bool(state & st.State_HasFocus)
+        return enabled, hovered, checked, partial, has_focus
+
+    @staticmethod
+    def _with_alpha(color: str, alpha: int) -> QColor:
+        c = QColor(color)
+        c.setAlpha(alpha)
+        return c
+
+    def _draw_focus_ring(self, painter: QPainter, rect: QRectF,
+                         theme: Theme) -> None:
+        pen = QPen(self._with_alpha(theme.accent, 110))
+        pen.setWidthF(max(1.5, rect.width() * 0.10))
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect.adjusted(-1.5, -1.5, 1.5, 1.5),
+                                rect.width() * 0.30,
+                                rect.width() * 0.30)
+
+    def _draw_check_box(self, option, painter: QPainter) -> None:
+        theme = _current
+        enabled, hovered, checked, partial, has_focus = self._state(option)
+        rect = self._center_square(option)
+        pen_w = max(1.5, rect.width() * 0.10)
+        rect = rect.adjusted(pen_w / 2, pen_w / 2, -pen_w / 2, -pen_w / 2)
+        radius = max(2.5, rect.width() * 0.24)
+
+        if not enabled:
+            fill = theme.surface_alt
+            border = theme.border
+            mark = theme.other_month
+            if checked or partial:
+                fill = mix_colors(theme.surface_alt, theme.text, 0.35)
+                mark = theme.bg
+        elif checked or partial:
+            if theme.dark:
+                fill = theme.accent
+                border = theme.accent
+                mark = theme.on_accent
+            else:
+                fill = theme.text
+                border = theme.text
+                mark = theme.surface
+        else:
+            fill = theme.surface_alt if hovered else theme.surface
+            border = theme.accent if hovered else theme.muted
+            mark = theme.on_accent
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if has_focus and enabled:
+            focus = QRectF(option.rect)
+            focus_side = min(focus.width(), focus.height())
+            frect = QRectF(focus.center().x() - focus_side / 2,
+                           focus.center().y() - focus_side / 2,
+                           focus_side, focus_side)
+            self._draw_focus_ring(painter, frect, theme)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(fill))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        pen = QPen(QColor(border))
+        pen.setWidthF(pen_w)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        if partial:
+            pen = QPen(QColor(mark))
+            pen.setWidthF(max(2.0, rect.width() * 0.15))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            y = rect.center().y()
+            painter.drawLine(QPointF(rect.left() + rect.width() * 0.25, y),
+                             QPointF(rect.right() - rect.width() * 0.25, y))
+        elif checked:
+            pen = QPen(QColor(mark))
+            pen.setWidthF(max(2.0, rect.width() * 0.155))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            x, y = rect.left(), rect.top()
+            w, h = rect.width(), rect.height()
+            painter.drawPolyline(QPolygonF([
+                QPointF(x + w * 0.24, y + h * 0.52),
+                QPointF(x + w * 0.43, y + h * 0.71),
+                QPointF(x + w * 0.77, y + h * 0.30),
+            ]))
+        painter.restore()
+
+    def _draw_radio_button(self, option, painter: QPainter) -> None:
+        theme = _current
+        enabled, hovered, checked, _partial, has_focus = self._state(option)
+        rect = self._center_square(option)
+        pen_w = max(1.6, rect.width() * 0.105)
+        rect = rect.adjusted(pen_w / 2, pen_w / 2, -pen_w / 2, -pen_w / 2)
+
+        if not enabled:
+            fill = theme.surface_alt
+            border = theme.border
+            dot = theme.other_month
+        elif checked:
+            fill = theme.surface
+            if theme.dark:
+                border = theme.accent
+                dot = theme.accent
+            else:
+                border = theme.text
+                dot = theme.text
+        else:
+            fill = theme.surface_alt if hovered else theme.surface
+            border = theme.accent if hovered else theme.muted
+            dot = theme.accent
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if has_focus and enabled:
+            focus = QRectF(option.rect)
+            side = min(focus.width(), focus.height())
+            frect = QRectF(focus.center().x() - side / 2,
+                           focus.center().y() - side / 2, side, side)
+            self._draw_focus_ring(painter, frect, theme)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(fill))
+        painter.drawEllipse(rect)
+
+        pen = QPen(QColor(border))
+        pen.setWidthF(pen_w)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen)
+        painter.drawEllipse(rect)
+
+        if checked:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(dot))
+            dot_size = rect.width() * 0.52
+            dot_rect = QRectF(rect.center().x() - dot_size / 2,
+                              rect.center().y() - dot_size / 2,
+                              dot_size, dot_size)
+            painter.drawEllipse(dot_rect)
+        painter.restore()
+
+
+def ensure_indicator_style(app) -> None:
+    """앱 스타일이 IndicatorProxyStyle을 거치도록 한 번만 설치한다."""
+    global _style_owner
+    if _style_owner is app:
+        return
+    if not isinstance(app.style(), IndicatorProxyStyle):
+        app.setStyle(IndicatorProxyStyle())
+    _style_owner = app
+
+
+def current() -> Theme:
+    return _current
+
+
 def apply_theme(app, mode: str, font_pt: int) -> Theme:
     """앱 전체에 테마와 폰트 크기를 적용하고 현재 테마를 돌려준다."""
-    global _current
+    global _current, _current_font_pt
     _current = DARK if resolve_dark(mode) else LIGHT
+    _current_font_pt = font_pt
     theme = _current
+    ensure_indicator_style(app)
 
     font = app.font()
     font.setPointSize(font_pt)

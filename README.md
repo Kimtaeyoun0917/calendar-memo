@@ -148,6 +148,9 @@
   (미루기)을 고를 수 있고, 미루기를 누르면 창이 닫히고 지정한
   시간 뒤 다시 울립니다.
 - 시스템 트레이 상주, 창을 닫으면 트레이로 최소화 (옵션에서 끄기 가능)
+- **Esc 키로 트레이로 숨기기**: 달력 창에서 `Esc`를 누르면 트레이로 숨겨집니다
+  (설정 → 일반에서 끄기 가능, 기본 켜짐). 일정 추가·설정 같은 대화상자에서는
+  평소처럼 `Esc`로 그 창만 닫힙니다.
 - 설정에서 **윈도우 시작 시 자동 실행**을 켜면 부팅 후 트레이로만
   시작해 재부팅해도 알람이 끊기지 않습니다. (기본 꺼짐)
 - 이미 실행 중일 때 다시 실행하면 기존 달력이 앞으로 나옵니다.
@@ -300,7 +303,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist_portable --workpath bu
   (결과: `release\CalendarMemo_Setup.exe`).
 - `packaging\build_release.ps1` — 테스트 → onedir/onefile 빌드 → 내장 자가 진단
   (`CalendarMemo.exe --self-test`) → Inno Setup 컴파일 → 조용한 설치·제거 검증 →
-  GitHub Release(`v1.2.0`, `latest`) 업로드까지 한 번에 수행합니다.
+  GitHub Release(`v1.2.1`, `latest`) 업로드까지 한 번에 수행합니다.
   버전은 저장소 루트의 `VERSION` 파일을 따릅니다.
 - `packaging\verify_release.ps1` — 설치 디렉터리·바로가기·시작 시 자동 실행
   레지스트리·제거 등록·설치본 자가 진단·제거 후 정리를 실제로 검증합니다.
