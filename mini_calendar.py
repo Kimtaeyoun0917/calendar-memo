@@ -113,6 +113,13 @@ class MiniCalendar(QWidget):
             label.setToolTip("드래그해서 미니 달력 이동")
             label.setCursor(Qt.CursorShape.OpenHandCursor)
             label.installEventFilter(self)
+        # 어느 자식 위젯(달력·목록·버튼 등)에 포커스가 있어도 Esc로
+        # 미니 달력만 숨길 수 있게 모든 자식 위젯에 이벤트 필터를 건다.
+        self._esc_filtered = {self.day_title, self.summary}
+        for child in self.findChildren(QWidget):
+            if child not in self._esc_filtered:
+                child.installEventFilter(self)
+                self._esc_filtered.add(child)
 
         self._apply_always_top(self.top_check.isChecked())
         self.apply_font(font_pt)
@@ -316,7 +323,44 @@ class MiniCalendar(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    # -- Esc로 숨기기 ---------------------------------------------------------
+
+    def _esc_hide_enabled(self) -> bool:
+        try:
+            return self.settings.value("esc_to_tray", True, type=bool)
+        except Exception:
+            return True
+
+    def _handle_escape(self) -> bool:
+        """Esc: 설정이 켜져 있으면 미니 달력만 숨긴다.
+
+        메인 창이나 앱은 그대로 두고 미니 달력만 사라진다.
+        설정(esc_to_tray)이 꺼져 있으면 아무 것도 하지 않는다.
+        """
+        if not self._esc_hide_enabled():
+            return False
+        self.hide()
+        try:
+            self.settings.setValue("mini_visible", False)
+            self.settings.setValue("mini_geometry", self.saveGeometry())
+        except Exception:
+            pass
+        self.visibility_changed.emit(False)
+        return True
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self._handle_escape()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def eventFilter(self, obj, event):  # noqa: N802
+        # 자식 위젯이 Esc를 먹지 않도록 여기서 먼저 가로챈다.
+        if (event.type() == QEvent.Type.KeyPress
+                and event.key() == Qt.Key.Key_Escape):
+            self._handle_escape()
+            return True
         # 제목·요약 라벨 위 드래그를 창 이동으로 바꾼다.
         if obj in (getattr(self, "day_title", None),
                    getattr(self, "summary", None)):

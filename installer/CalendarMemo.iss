@@ -1,4 +1,4 @@
-; CalendarMemo (달력 메모) — Inno Setup installer script (v1.2.1+)
+; CalendarMemo (달력 메모) — Inno Setup installer script (v1.2.2+)
 ;
 ; - installs the app as --onedir (no _MEI extraction delay on every launch)
 ; - native LZMA2 Setup EXE (no duplicated Python runtime inside the installer)
@@ -10,7 +10,7 @@
 
 #define MyAppName "달력 메모 (CalendarMemo)"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.1"
+  #define MyAppVersion "1.2.2"
 #endif
 #define MyAppPublisher "CalendarMemo"
 #define MyAppExeName "CalendarMemo.exe"
@@ -40,6 +40,7 @@ WizardStyle=modern
 MinVersion=10.0
 CloseApplications=no
 RestartApplications=no
+UsePreviousTasks=yes
 AllowNoIcons=yes
 UsePreviousAppDir=yes
 SetupLogging=no

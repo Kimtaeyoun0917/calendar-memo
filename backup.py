@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 APP_NAME = "CalendarMemo"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 BACKUP_FORMAT = "calendarmemo-backup"
 BACKUP_FORMAT_VERSION = 1
 MANIFEST_NAME = "manifest.json"

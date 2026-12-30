@@ -21,7 +21,7 @@ if (Test-Path $versionFile) {
         $Version = $fileVersion
     }
 }
-if (-not $Version) { $Version = "1.2.1" }
+if (-not $Version) { $Version = "1.2.2" }
 
 function Run-Native([string]$Label, [scriptblock]$Block) {
     Write-Host "::group::$Label"
@@ -49,7 +49,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 $testFiles = @(
     "test_db.py", "test_smart.py", "test_backup.py",
     "test_share_weather.py", "test_ime.py", "test_init_order.py",
-    "test_ui_smoke.py"
+    "test_updater.py", "test_ui_smoke.py"
 )
 try {
     foreach ($f in $testFiles) {
@@ -231,17 +231,20 @@ $notesFile = Join-Path $env:RUNNER_TEMP "cm_release_notes.md"
 $setupMB = "{0:N1}" -f ($setupSize / 1MB)
 $portableMB = "{0:N1}" -f ($portableSize / 1MB)
 $notes = @"
-달력 메모 (CalendarMemo) v$Version — 체크·라디오 표시 수정, Esc로 트레이 숨기기 (Windows 10/11용)
+달력 메모 (CalendarMemo) v$Version — 미니 달력 Esc 숨기기, 조용한 트레이, 업데이트·자동 백업·롤백 (Windows 10/11용)
 
 ## 다운로드
 - **CalendarMemo_Setup.exe** ($setupMB MB) — 권장: 설치 프로그램. 설치 경로 선택, 바탕화면·시작 메뉴 바로가기, Windows 시작 시 자동 실행 옵션, 설정 앱 제거 등록을 지원합니다.
 - **CalendarMemo.exe** ($portableMB MB) — 설치 없이 단독 실행하는 포터블 버전
-- 일정 데이터는 기존과 같이 %APPDATA%\CalendarMemo 에 저장되며, 설치·업데이트·제거 때 지워지지 않습니다.
+- 일정 데이터는 기존과 같이 %APPDATA%\CalendarMemo 에 저장되며, 설치·업데이트·롤백·제거 때 지워지지 않습니다.
 
 ## v$Version 변경 사항
-- **체크박스·라디오 버튼 표시 수정**: '일정 추가' 창의 '반복 없음 / 반복', '일정 시작 기준 / 지정 시각', '알람 사용', '정시·10분 전·30분 전…', '분류', '종일' 등 앱 전체의 체크박스와 라디오 버튼이 라이트·다크 테마 모두에서 또렷하게 보입니다. 체크하면 진한 사각형(다크 테마에서는 강조색)이 속까지 꽉 차고 흰 체크 표시가 선명하게 그려지며, 라디오 버튼은 체크 시 가운데 점이 분명하게 보입니다.
-- **Esc 키로 트레이로 숨기기**: 달력 창에서 Esc 키를 누르면 트레이로 숨겨집니다. 일정 추가·설정 같은 대화상자에서는 평소처럼 Esc로 그 창만 닫힙니다. 설정 → 일반의 'Esc 키로 트레이로 숨기기'에서 끌 수 있습니다(기본 켜짐).
-- 그 밖의 기존 기능(분류·12시간제·반복 선택·공유·백업)과 %APPDATA%\CalendarMemo 데이터는 그대로 호환됩니다.
+- **미니 달력 Esc로 숨기기**: 미니 달력에서 Esc 키를 누르면 미니 달력만 숨겨집니다. 메인 창이나 앱은 그대로 유지되며, 설정 → 일반의 'Esc 키로 트레이로 숨기기'가 꺼져 있으면 동작하지 않습니다.
+- **트레이로 조용히 숨기기**: 창을 닫거나 Esc로 트레이에 숨길 때 "트레이에서 계속 실행 중입니다" 알림(풍선/토스트)이 더 이상 뜨지 않습니다. 알람 알림은 그대로 유지됩니다.
+- **업데이트 확인·설치 (설정 → 업데이트, 옵션 → 업데이트 확인)**: GitHub Releases에서 새 버전을 확인하고 버튼 한 번으로 내려받아 설치합니다. 현재 버전과 릴리스 노트를 보여 주고, 다운로드 진행률을 표시하며, 오프라인·요청 한도 초과 등 오류는 한국어로 안내합니다. '시작 시 업데이트 확인'은 기본 꺼짐입니다.
+- **업데이트 전 자동 백업·이전 버전 롤백**: 업데이트를 설치하기 직전 현재 버전(설치 폴더 전체 또는 포터블 exe)을 %APPDATA%\CalendarMemo\updates\backups 에 자동 백업(최근 3개 보관)하고, '이전 버전으로 롤백' 버튼으로 언제든 되돌릴 수 있습니다. 일정 데이터는 유지됩니다.
+- 설치 프로그램 업데이트는 이전 설치 폴더·작업(바로가기·자동 실행) 선택을 유지합니다.
+- 그 밖의 기존 기능(체크·라디오 표시, 분류·12시간제·반복 선택·공유·백업)과 %APPDATA%\CalendarMemo 데이터는 그대로 호환됩니다.
 "@
 Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 

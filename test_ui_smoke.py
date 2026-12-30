@@ -685,6 +685,11 @@ def main():
         actions["휴지통"].trigger()
         app.processEvents()
         check("메뉴에서 설정/검색/휴지통 열기", True)
+        check("옵션 메뉴에 업데이트 확인 항목",
+              "업데이트 확인" in actions)
+        actions["업데이트 확인"].trigger()
+        app.processEvents()
+        check("메뉴에서 업데이트 확인 열기", True)
     finally:
         SettingsDialog.exec = orig_settings_exec
         SearchDialog.exec = orig_search_exec
@@ -2376,9 +2381,78 @@ def main():
     app.processEvents()
     _EscQTest.keyClick(win, Qt.Key.Key_Escape)
     app.processEvents()
-    check("Esc → 메인 창이 트레이로 숨겨짐(앱 종료 아님)",
-          not win.isVisible() and len(win.tray.messages) >= 1
+    check("Esc → 메인 창이 조용히 트레이로 숨겨짐(알림 없음·앱 종료 아님)",
+          not win.isVisible() and len(win.tray.messages) == 0
           and _QApp.instance() is app)
+
+    win.show()
+    app.processEvents()
+    win.close()
+    app.processEvents()
+    check("창 닫기 → 트레이로 조용히 숨김(알림 없음)",
+          not win.isVisible() and len(win.tray.messages) == 0)
+
+    # 알람 트레이 알림은 그대로 울려야 한다.
+    _alarm_ev = Event(id=None, title="알람 알림 확인", date=today,
+                      start_time=time(9, 0), end_time=time(10, 0))
+    win._tray_notify(_alarm_ev)
+    app.processEvents()
+    check("알람 트레이 알림은 유지",
+          len(win.tray.messages) == 1
+          and "알람" in str(win.tray.messages[0][0])
+          and win.tray.messages[0][1] == "알람 알림 확인")
+    win.tray.messages.clear()
+
+    print("[미니 달력 Esc로 숨기기]")
+    win.show()
+    win.settings.setValue("esc_to_tray", True)
+    win.mini.show()
+    app.processEvents()
+    check("미니 달력 표시", win.mini.isVisible())
+    _EscQTest.keyClick(win.mini, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("미니 달력 Esc → 미니 달력만 숨김(메인 창·앱 유지)",
+          (not win.mini.isVisible()) and win.isVisible()
+          and _QApp.instance() is app
+          and len(win.tray.messages) == 0
+          and win.settings.value(
+              "mini_visible", True, type=bool) is False)
+
+    win.mini.show()
+    app.processEvents()
+    _EscQTest.keyClick(win.mini.calendar, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("미니 달력 자식 달력 위젯에서 Esc → 숨김",
+          not win.mini.isVisible() and win.isVisible())
+
+    win.mini.show()
+    app.processEvents()
+    _EscQTest.keyClick(win.mini.event_list, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("미니 달력 일정 목록에서 Esc → 숨김",
+          not win.mini.isVisible() and win.isVisible())
+
+    win.mini.show()
+    app.processEvents()
+    _EscQTest.keyClick(win.mini.top_check, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("미니 달력 체크박스에서 Esc → 숨김",
+          not win.mini.isVisible() and win.isVisible())
+
+    win.settings.setValue("esc_to_tray", False)
+    win.mini.show()
+    app.processEvents()
+    _EscQTest.keyClick(win.mini, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("esc_to_tray 꺼짐 → 미니 달력 Esc로 숨기지 않음",
+          win.mini.isVisible())
+    _EscQTest.keyClick(win.mini.calendar, Qt.Key.Key_Escape)
+    app.processEvents()
+    check("esc_to_tray 꺼짐 → 자식 위젯 Esc에도 그대로",
+          win.mini.isVisible())
+    win.settings.setValue("esc_to_tray", True)
+    win.mini.hide()
+    app.processEvents()
 
     win.show()
     app.processEvents()
@@ -2421,6 +2495,198 @@ def main():
           win.settings.value("esc_to_tray", True, type=bool) is False)
     win.settings.setValue("esc_to_tray", True)
     app.processEvents()
+
+    print("[업데이트 설정·자동 백업·롤백 UI]")
+    import updater as _upd
+    from updater import ReleaseAsset as _RA
+    from updater import ReleaseInfo as _RI
+    from extra_dialogs import UpdateSettingsWidget as _UpdateWidget
+
+    win.updates_dir = tmp / "updates_test"
+    _udir = win.updates_dir
+    _inst = tmp / "UpdateInstall"
+    (_inst / "_internal").mkdir(parents=True, exist_ok=True)
+    _inst_exe = _inst / "CalendarMemo.exe"
+    _inst_exe.write_bytes(b"MZold-install")
+    (_inst / "_internal" / "lib.txt").write_text("old", encoding="utf-8")
+    _fake_release = _RI(
+        tag="v9.9.9", version="9.9.9", name="테스트 릴리스",
+        notes="· 테스트용 새 기능\n· 버그 수정",
+        html_url="https://example.invalid/release",
+        published_at="2026-12-30T00:00:00Z",
+        assets=[
+            _RA("CalendarMemo_Setup.exe",
+                "https://example.invalid/setup.exe", 1234),
+            _RA("CalendarMemo.exe",
+                "https://example.invalid/portable.exe", 1234),
+        ])
+    _check_calls = []
+
+    def _fake_check():
+        _check_calls.append(True)
+        return _fake_release
+
+    _ready_plans = []
+    _rollback_calls = []
+
+    def _fake_prepare(release, progress_cb):
+        progress_cb(50, 100)
+        progress_cb(100, 100)
+        entry = _upd.create_backup(
+            "1.2.2", _inst_exe, _upd.MODE_SETUP, _udir)
+        return {
+            "version": release.version,
+            "tag": release.tag,
+            "install_mode": _upd.MODE_SETUP,
+            "asset_path": str(_udir / "downloads"
+                              / "CalendarMemo_Setup_v9.9.9.exe"),
+            "exe_path": str(_inst_exe),
+            "install_dir": str(_inst),
+            "backup_id": entry.path,
+            "current_version": "1.2.2",
+            "created_at": "2026-12-30T21:00:00",
+        }
+
+    _udlg = SettingsDialog(
+        win.settings, parent=win, current_data_dir=str(store.data_dir),
+        store=store, updates_dir=_udir, app_version="1.2.2",
+        install_mode=_upd.MODE_SETUP, update_exe_path=_inst_exe,
+        update_check_fn=_fake_check,
+        update_prepare_fn=_fake_prepare,
+        update_ready_callback=lambda plan: _ready_plans.append(plan),
+        update_rollback_fn=lambda entry: _rollback_calls.append(entry.id))
+    _udlg.show()
+    app.processEvents()
+    _utabs = _udlg.findChild(QTabWidget)
+    _utexts = [_utabs.tabText(i) for i in range(_utabs.count())]
+    check("설정 창에 업데이트 탭", "업데이트" in _utexts)
+    _utabs.setCurrentIndex(_utexts.index("업데이트"))
+    app.processEvents()
+    _uw = _udlg.update_widget
+    check("업데이트 탭: 현재 버전·자동 확인 기본 꺼짐·버튼 초기 상태",
+          "v1.2.2" in _uw.version_label.text()
+          and _uw.auto_check.isChecked() is False
+          and not _uw.apply_btn.isEnabled()
+          and not _uw.rollback_btn.isEnabled()
+          and "저장된 백업이 없습니다" in _uw.backup_label.text()
+          and _uw.check_btn.text() == "업데이트 확인"
+          and _uw.apply_btn.text() == "다운로드 및 업데이트"
+          and _uw.rollback_btn.text() == "이전 버전으로 롤백")
+    _uw.auto_check.setChecked(True)
+    _udlg._on_save()
+    app.processEvents()
+    check("설정 저장으로 시작 시 업데이트 확인 저장",
+          win.settings.value(
+              "auto_check_updates", False, type=bool) is True)
+    win.settings.setValue("auto_check_updates", False)
+    # _on_save 는 대화상자를 닫으므로(=accept) 다시 띄워 이어서 검증한다.
+    _udlg.show()
+    app.processEvents()
+
+    _uw.check_btn.click()
+    check("업데이트 확인 완료·새 버전 안내",
+          wait_until(
+              lambda: "새 버전 v9.9.9" in _uw.status_label.text(),
+              timeout=5.0)
+          and len(_check_calls) == 1)
+    check("새 버전: 다운로드 버튼 활성·릴리스 노트·링크 표시",
+          _uw.apply_btn.isEnabled()
+          and "테스트용 새 기능" in _uw.notes.toPlainText()
+          and _uw.notes.isVisible()
+          and _uw.release_link.isVisible())
+
+    _uw.apply_btn.click()
+    check("다운로드·업데이트 준비 완료(진행률 100%·백업 생성)",
+          wait_until(lambda: len(_ready_plans) == 1, timeout=5.0)
+          and _uw.progress.value() == 100
+          and "v9.9.9" in _uw.status_label.text()
+          and len(_upd.list_backups(_udir)) == 1
+          and _ready_plans[0]["backup_id"]
+          == _upd.list_backups(_udir)[0].path)
+    _uw._set_busy(False)
+    check("업데이트 후 백업 정보 표시·롤백 버튼 활성",
+          "v1.2.2" in _uw.backup_label.text()
+          and _uw.rollback_btn.isEnabled())
+    _uw.rollback_btn.click()
+    app.processEvents()
+    check("이전 버전으로 롤백 버튼 → 롤백 콜백 호출",
+          len(_rollback_calls) == 1
+          and _rollback_calls[0]
+          == _upd.list_backups(_udir)[0].path)
+    _udlg.close()
+    app.processEvents()
+
+    # 최신 버전일 때 안내·개발 모드 비활성·오류 안내
+    _uw_up = _UpdateWidget(
+        win.settings, updates_dir=_udir, app_version="1.2.2",
+        install_mode=_upd.MODE_SETUP,
+        check_fn=lambda: _RI("v1.2.2", "1.2.2", "", ""),
+        prepare_fn=lambda r, cb: {}, ready_callback=lambda p: None,
+        rollback_fn=lambda e: None)
+    _uw_up.show()
+    app.processEvents()
+    _uw_up.check_btn.click()
+    check("최신 버전이면 최신 안내·다운로드 버튼 비활성",
+          wait_until(
+              lambda: "최신 버전(v1.2.2)" in _uw_up.status_label.text(),
+              timeout=5.0)
+          and not _uw_up.apply_btn.isEnabled())
+    _uw_up.close()
+
+    _uw_dev = _UpdateWidget(
+        win.settings, updates_dir=tmp / "updates_empty",
+        app_version="1.2.2", install_mode=_upd.MODE_DEV,
+        check_fn=lambda: _fake_release,
+        prepare_fn=lambda r, cb: {}, ready_callback=lambda p: None,
+        rollback_fn=lambda e: None)
+    _uw_dev.show()
+    app.processEvents()
+    check("개발 모드 안내·다운로드 버튼 비활성",
+          "개발 모드" in _uw_dev.status_label.text()
+          and not _uw_dev.apply_btn.isEnabled())
+    _uw_dev.check_btn.click()
+    wait_until(
+        lambda: "새 버전 v9.9.9" in _uw_dev.status_label.text(),
+        timeout=5.0)
+    check("개발 모드에서는 새 버전이 있어도 자동 설치 비활성",
+          not _uw_dev.apply_btn.isEnabled())
+    _uw_dev.close()
+
+    def _raising_check():
+        raise _upd.UpdateError(
+            "업데이트 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.")
+
+    _uw_err = _UpdateWidget(
+        win.settings, updates_dir=_udir, app_version="1.2.2",
+        install_mode=_upd.MODE_SETUP, check_fn=_raising_check)
+    _uw_err.show()
+    app.processEvents()
+    _uw_err.check_btn.click()
+    check("업데이트 확인 실패 시 한국어 안내",
+          wait_until(
+              lambda: "확인하지 못했습니다"
+              in _uw_err.status_label.text(), timeout=5.0)
+          and "인터넷 연결을 확인해 주세요"
+          in _uw_err.status_label.text())
+    _uw_err.close()
+
+    print("[시작 시 업데이트 확인 알림]")
+    win._on_update_checked(_upd.UpdateError("오프라인"))
+    check("업데이트 확인 실패는 조용히 무시",
+          win.update_action.text() == "업데이트 확인")
+    win._available_update = None
+    _real_tray2 = win.tray
+    _note_tray = _FakeTray()
+    win.tray = _note_tray
+    win._on_update_checked(_fake_release)
+    app.processEvents()
+    check("새 버전 있으면 메뉴·트레이 알림",
+          "새 버전 v9.9.9" in win.update_action.text()
+          and len(_note_tray.messages) == 1
+          and "v9.9.9" in str(_note_tray.messages[0][1]))
+    win.tray = _real_tray2
+    win.update_action.setText("업데이트 확인")
+    win._available_update = None
 
     print("[종료 경로]")
     win.mini.allow_close = True

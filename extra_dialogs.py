@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import html
+import threading
 from datetime import date, timedelta
+from pathlib import Path
 
-from PyQt6.QtCore import QDate, Qt
+from PyQt6.QtCore import QDate, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -24,6 +27,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -38,6 +42,7 @@ try:
 except ImportError:  # pragma: no cover
     QKeySequenceEdit = None
 
+import updater
 from autostart import is_autostart_enabled
 from db import Store
 from textutil import format_clock
@@ -224,8 +229,383 @@ class CategoryManagerDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class UpdateSettingsWidget(QWidget):
+    """설정 → 업데이트: 새 버전 확인·설치와 이전 버전 백업·롤백."""
+
+    check_finished = pyqtSignal(object)
+    progress_changed = pyqtSignal(int, int)
+    prepare_finished = pyqtSignal(object)
+
+    def __init__(self, settings, parent=None, *,
+                 updates_dir=None, app_version=None, install_mode=None,
+                 exe_path=None, check_fn=None, prepare_fn=None,
+                 ready_callback=None, rollback_fn=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.updates_dir = (
+            Path(updates_dir) if updates_dir is not None
+            else updater.default_updates_dir())
+        self.app_version = updater.normalize_version(
+            app_version or updater.APP_VERSION)
+        self.install_mode = (
+            install_mode
+            or updater.detect_install_mode(exe_path=exe_path))
+        self.exe_path = exe_path
+        self._check_fn = check_fn or updater.fetch_latest_release
+        self._prepare_fn = prepare_fn
+        self._ready_callback = ready_callback
+        self._rollback_fn = rollback_fn
+        self.latest_release = None
+        self._busy = False
+
+        self.check_finished.connect(self._on_check_finished)
+        self.progress_changed.connect(self._on_progress)
+        self.prepare_finished.connect(self._on_prepare_finished)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        layout.addWidget(QLabel("<b>프로그램 업데이트</b>"))
+        info_row = QHBoxLayout()
+        self.version_label = QLabel(f"현재 버전: v{self.app_version}")
+        self.mode_label = QLabel(
+            updater.MODE_LABELS.get(self.install_mode, self.install_mode))
+        from theme import current as _theme
+        self.mode_label.setStyleSheet(f"color:{_theme().muted};")
+        info_row.addWidget(self.version_label)
+        info_row.addStretch(1)
+        info_row.addWidget(self.mode_label)
+        layout.addLayout(info_row)
+
+        layout.addWidget(_hint(
+            "GitHub Releases에서 새 버전을 확인하고 내려받아 설치합니다. "
+            "업데이트를 설치하기 전에 지금 버전을 자동으로 백업하므로, "
+            "문제가 있으면 '이전 버전으로 롤백'으로 되돌릴 수 있습니다. "
+            "일정 데이터(%APPDATA%\\CalendarMemo)는 업데이트·롤백 때 "
+            "그대로 유지됩니다."))
+
+        self.auto_check = QCheckBox(
+            "시작 시 업데이트 확인 (새 버전이 있으면 알려 줌)")
+        self.auto_check.setChecked(self.settings.value(
+            "auto_check_updates", False, type=bool))
+        self.auto_check.setToolTip(
+            "프로그램을 시작할 때 한 번 GitHub에서 새 버전이 있는지 "
+            "조용히 확인합니다. 인터넷이 없으면 아무 일도 하지 않습니다.")
+        layout.addWidget(self.auto_check)
+
+        button_row = QHBoxLayout()
+        self.check_btn = QPushButton("업데이트 확인")
+        self.check_btn.clicked.connect(self._check_clicked)
+        self.apply_btn = QPushButton("다운로드 및 업데이트")
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.clicked.connect(self._apply_clicked)
+        button_row.addWidget(self.check_btn)
+        button_row.addWidget(self.apply_btn)
+        button_row.addStretch(1)
+        layout.addLayout(button_row)
+
+        self.status_label = QLabel(
+            "업데이트를 확인하려면 '업데이트 확인'을 누르세요.")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+        self.progress_label = QLabel("")
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setVisible(False)
+        layout.addWidget(self.progress_label)
+
+        self.notes = QPlainTextEdit()
+        self.notes.setReadOnly(True)
+        self.notes.setMaximumHeight(150)
+        self.notes.setVisible(False)
+        layout.addWidget(self.notes)
+        self.release_link = QLabel("")
+        self.release_link.setOpenExternalLinks(True)
+        self.release_link.setWordWrap(True)
+        self.release_link.setVisible(False)
+        layout.addWidget(self.release_link)
+
+        layout.addWidget(QLabel("<b>이전 버전 백업·롤백</b>"))
+        self.backup_label = QLabel("")
+        self.backup_label.setWordWrap(True)
+        layout.addWidget(self.backup_label)
+        self.rollback_btn = QPushButton("이전 버전으로 롤백")
+        self.rollback_btn.clicked.connect(self._rollback_clicked)
+        layout.addWidget(self.rollback_btn)
+        self.backup_hint = _hint("")
+        layout.addWidget(self.backup_hint)
+        layout.addStretch(1)
+
+        if self.install_mode == updater.MODE_DEV:
+            self.apply_btn.setToolTip(
+                "개발 모드(python main.py)에서는 자동으로 설치 파일을 "
+                "바꿀 수 없습니다.")
+            self.status_label.setText(
+                "개발 모드(python main.py)로 실행 중이라 업데이트 설치는 "
+                "지원하지 않습니다. 설치 버전(CalendarMemo_Setup.exe)이나 "
+                "포터블 exe로 실행할 때 사용할 수 있습니다.")
+        self._reload_backups()
+
+    # -- 상태 표시 ----------------------------------------------------------
+
+    def _reload_backups(self) -> None:
+        try:
+            backups = updater.list_backups(self.updates_dir)
+        except Exception:  # noqa: BLE001 - 백업 정보를 못 읽어도 화면은 뜬다
+            backups = []
+        if not backups:
+            self.backup_label.setText("저장된 백업이 없습니다.")
+            self.rollback_btn.setEnabled(False)
+            self.backup_hint.setText(
+                "업데이트를 설치하면 설치 직전 버전이 자동으로 "
+                f"백업됩니다(최근 {updater.MAX_BACKUPS}개 보관). "
+                "아직 백업이 없어 되돌릴 수 없습니다.")
+            return
+        newest = backups[0]
+        when = updater.format_timestamp(newest.created_at)
+        mode = ("설치 버전" if newest.install_mode == updater.MODE_SETUP
+                else "포터블 버전")
+        extra = (f" · 이전 백업 {len(backups) - 1}개 더 있음"
+                 if len(backups) > 1 else "")
+        self.backup_label.setText(
+            f"최신 백업: v{newest.version} · {when} · {mode} · "
+            f"{updater.human_size(newest.total_size)}{extra}")
+        self.backup_hint.setText(
+            "롤백하면 프로그램이 백업 시점 버전으로 되돌아가고 다시 "
+            "시작됩니다. 일정 데이터는 그대로 남습니다.")
+        self.rollback_btn.setEnabled(
+            not self._busy and self._rollback_fn is not None)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.check_btn.setEnabled(not busy)
+        try:
+            has_backup = bool(updater.list_backups(self.updates_dir))
+        except Exception:  # noqa: BLE001
+            has_backup = False
+        self.rollback_btn.setEnabled(
+            not busy and has_backup and self._rollback_fn is not None)
+        self.apply_btn.setEnabled(
+            not busy and self.latest_release is not None
+            and updater.is_newer(
+                self.latest_release.version, self.app_version)
+            and self.install_mode != updater.MODE_DEV)
+
+    def _lock_controls(self) -> None:
+        self._busy = True
+        self.check_btn.setEnabled(False)
+        self.apply_btn.setEnabled(False)
+        self.rollback_btn.setEnabled(False)
+
+    # -- 업데이트 확인 -------------------------------------------------------
+
+    def _check_clicked(self) -> None:
+        if self._busy:
+            return
+        self.latest_release = None
+        self._set_busy(True)
+        self.status_label.setText("최신 버전을 확인하는 중입니다…")
+        self.progress.setVisible(False)
+        self.progress_label.setVisible(False)
+        self.notes.setVisible(False)
+        self.release_link.setVisible(False)
+        check_fn = self._check_fn
+
+        def work():
+            try:
+                result = check_fn()
+            except Exception as exc:  # noqa: BLE001 - 화면에 이유를 보여 준다
+                result = exc
+            try:
+                self.check_finished.emit(result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True,
+                         name="CalendarMemoUpdateCheck").start()
+
+    def _on_check_finished(self, result) -> None:
+        self._set_busy(False)
+        if isinstance(result, Exception):
+            self.status_label.setText(
+                f"업데이트를 확인하지 못했습니다.\n{result}")
+            return
+        if not isinstance(result, updater.ReleaseInfo):
+            self.status_label.setText("업데이트 정보를 읽지 못했습니다.")
+            return
+        if not updater.is_newer(result.version, self.app_version):
+            self.status_label.setText(
+                f"최신 버전(v{self.app_version})을 사용 중입니다.")
+            return
+        self.latest_release = result
+        message = (f"새 버전 v{result.version}이(가) 있습니다. "
+                   f"(현재 v{self.app_version})")
+        if self.install_mode == updater.MODE_DEV:
+            message += (
+                "\n개발 모드(python main.py)에서는 자동 설치를 할 수 "
+                "없습니다.")
+        self.status_label.setText(message)
+        notes = (result.notes or "").strip()
+        if notes:
+            self.notes.setPlainText(notes)
+            self.notes.setVisible(True)
+        if result.html_url:
+            self.release_link.setText(
+                '<a href="'
+                + html.escape(result.html_url, quote=True)
+                + '">릴리스 페이지 열기</a>')
+            self.release_link.setVisible(True)
+        self._set_busy(False)
+
+    # -- 다운로드·적용 -------------------------------------------------------
+
+    def _apply_clicked(self) -> None:
+        release = self.latest_release
+        if self._busy or release is None:
+            return
+        if self.install_mode == updater.MODE_DEV:
+            self.status_label.setText(
+                "개발 모드(python main.py)에서는 자동 업데이트를 설치할 수 "
+                "없습니다.")
+            return
+        answer = QMessageBox.question(
+            self, "업데이트 설치",
+            f"새 버전 v{release.version}(으)로 업데이트합니다.\n\n"
+            f"· 설치 직전 현재 버전(v{self.app_version})은 자동으로 "
+            "백업됩니다.\n"
+            "· 다운로드가 끝나면 앱이 닫혔다가 새 버전으로 다시 "
+            "열립니다.\n"
+            "· 일정 데이터는 그대로 유지됩니다.\n\n"
+            "지금 다운로드하고 업데이트할까요?")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._set_busy(True)
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.progress_label.setText("다운로드를 준비하는 중입니다…")
+        self.progress_label.setVisible(True)
+        self.status_label.setText(f"v{release.version} 다운로드 중…")
+        prepare_fn = self._prepare_fn
+
+        def progress_cb(done, total):
+            try:
+                self.progress_changed.emit(
+                    int(done or 0), int(total or 0))
+            except RuntimeError:
+                pass
+
+        def work():
+            try:
+                if prepare_fn is not None:
+                    plan = prepare_fn(release, progress_cb)
+                else:
+                    plan = updater.prepare_update(
+                        release,
+                        install_mode=self.install_mode,
+                        exe_path=self.exe_path,
+                        current_version=self.app_version,
+                        updates_dir=self.updates_dir,
+                        progress_cb=progress_cb)
+            except Exception as exc:  # noqa: BLE001
+                plan = exc
+            try:
+                self.prepare_finished.emit(plan)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True,
+                         name="CalendarMemoUpdateDownload").start()
+
+    def _on_progress(self, done: int, total: int) -> None:
+        if total > 0:
+            self.progress.setRange(0, 100)
+            percent = max(0, min(100, int(done * 100 / total)))
+            self.progress.setValue(percent)
+            self.progress_label.setText(
+                "다운로드 중… "
+                f"{updater.human_size(done)} / "
+                f"{updater.human_size(total)} ({percent}%)")
+        else:
+            self.progress.setRange(0, 0)
+            self.progress_label.setText(
+                f"다운로드 중… {updater.human_size(done)}")
+
+    def _on_prepare_finished(self, plan) -> None:
+        if isinstance(plan, Exception):
+            self._set_busy(False)
+            self.progress.setVisible(False)
+            self.progress_label.setVisible(False)
+            self.status_label.setText(
+                f"업데이트를 준비하지 못했습니다.\n{plan}")
+            return
+        if not isinstance(plan, dict):
+            self._set_busy(False)
+            self.progress.setVisible(False)
+            self.progress_label.setVisible(False)
+            self.status_label.setText("업데이트를 준비하지 못했습니다.")
+            return
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        self.progress_label.setText(
+            "다운로드 완료 · 현재 버전을 백업했습니다.")
+        self.status_label.setText(
+            f"v{plan.get('version', '')} 업데이트를 적용합니다. "
+            "앱이 잠시 닫혔다가 다시 열립니다…")
+        self._lock_controls()
+        self._reload_backups()
+        self.rollback_btn.setEnabled(False)
+        if self._ready_callback is not None:
+            self._ready_callback(plan)
+        else:
+            self._set_busy(False)
+            QMessageBox.information(
+                self, "업데이트 준비 완료",
+                f"v{plan.get('version', '')} 업데이트 파일을 내려받고 "
+                "현재 버전을 백업했습니다.\n"
+                "앱을 다시 시작하면 업데이트가 적용됩니다.")
+
+    # -- 롤백 ---------------------------------------------------------------
+
+    def update_failed(self, message: str) -> None:
+        """적용 시작 단계에서 실패했을 때 잠긴 버튼을 풀고 이유를 보여 준다."""
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.progress_label.setVisible(False)
+        self.status_label.setText(
+            f"업데이트를 시작하지 못했습니다.\n{message}")
+
+    def _rollback_clicked(self) -> None:
+        if self._busy:
+            return
+        backups = updater.list_backups(self.updates_dir)
+        if not backups:
+            self._reload_backups()
+            return
+        entry = backups[0]
+        when = updater.format_timestamp(entry.created_at)
+        answer = QMessageBox.question(
+            self, "이전 버전으로 롤백",
+            f"백업해 둔 v{entry.version} ({when}) 버전으로 되돌릴까요?\n\n"
+            "· 앱이 닫혔다가 백업 시점 버전으로 다시 열립니다.\n"
+            "· 그동안 만든 일정 데이터는 그대로 남습니다.\n"
+            "· 프로그램 파일만 이전 버전으로 바뀝니다.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._rollback_fn is None:
+            self.status_label.setText(
+                "이 화면에서는 롤백을 시작할 수 없습니다.")
+            return
+        self._rollback_fn(entry)
+
+
 class SettingsDialog(QDialog):
-    """폰트·단축키·표시·스마트 기능·데이터 옵션."""
+    """폰트·단축키·표시·스마트 기능·데이터·업데이트 옵션."""
 
     def __init__(self, settings, parent=None,
                  holiday_last_updated=None,
@@ -234,7 +614,16 @@ class SettingsDialog(QDialog):
                  backup_callback=None,
                  restore_callback=None,
                  full_backup_callback=None,
-                 store=None):
+                 store=None,
+                 updates_dir=None,
+                 app_version=None,
+                 install_mode=None,
+                 update_exe_path=None,
+                 update_check_fn=None,
+                 update_prepare_fn=None,
+                 update_ready_callback=None,
+                 update_rollback_fn=None,
+                 initial_tab=None):
         super().__init__(parent)
         self.settings = settings
         self.store = store
@@ -247,6 +636,7 @@ class SettingsDialog(QDialog):
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
+        self.tabs = tabs
         tabs.addTab(self._scroll(self._general_tab(holiday_last_updated)),
                     "일반")
         tabs.addTab(self._scroll(self._smart_tab()), "스마트 기능")
@@ -255,6 +645,21 @@ class SettingsDialog(QDialog):
             tabs.addTab(self._scroll(self.category_manager), "분류·색상")
         tabs.addTab(self._scroll(self._data_tab(current_data_dir)),
                     "데이터·연동")
+        self.update_widget = UpdateSettingsWidget(
+            self.settings,
+            updates_dir=updates_dir,
+            app_version=app_version,
+            install_mode=install_mode,
+            exe_path=update_exe_path,
+            check_fn=update_check_fn,
+            prepare_fn=update_prepare_fn,
+            ready_callback=update_ready_callback,
+            rollback_fn=update_rollback_fn,
+        )
+        self.update_tab_index = tabs.addTab(
+            self._scroll(self.update_widget), "업데이트")
+        if initial_tab == "update":
+            tabs.setCurrentIndex(self.update_tab_index)
         layout.addWidget(tabs, stretch=1)
 
         buttons = QDialogButtonBox(
@@ -693,6 +1098,8 @@ class SettingsDialog(QDialog):
         s.setValue("meeting_keywords",
                    self.meeting_keywords_edit.text().strip())
         s.setValue("data_dir", self.data_dir_edit.text().strip())
+        s.setValue("auto_check_updates",
+                   self.update_widget.auto_check.isChecked())
         self.accept()
 
 

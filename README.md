@@ -19,7 +19,7 @@
 - main 브랜치가 업데이트될 때마다 GitHub Actions가 테스트·빌드·설치 검증을 거쳐
   최신 릴리스와 `latest` 주소에 올립니다.
 - 일정 데이터는 기존과 같이 `%APPDATA%\CalendarMemo`에 저장되며,
-  설치·업데이트·제거 때 지워지지 않습니다.
+  설치·업데이트·롤백·제거 때 지워지지 않습니다.
 
 ## 기능
 
@@ -151,6 +151,12 @@
 - **Esc 키로 트레이로 숨기기**: 달력 창에서 `Esc`를 누르면 트레이로 숨겨집니다
   (설정 → 일반에서 끄기 가능, 기본 켜짐). 일정 추가·설정 같은 대화상자에서는
   평소처럼 `Esc`로 그 창만 닫힙니다.
+- **미니 달력 Esc로 숨기기**: 미니 달력에서 `Esc`를 누르면 미니 달력만 숨겨집니다.
+  메인 창이나 앱은 그대로 유지되며, 위 'Esc 키로 트레이로 숨기기' 설정이
+  꺼져 있으면 동작하지 않습니다.
+- **트레이로 조용히 숨기기**: 창을 닫거나 `Esc`로 트레이에 숨길 때
+  "트레이에서 계속 실행 중입니다" 알림(풍선/토스트)을 띄우지 않습니다.
+  알람 알림은 그대로 울립니다.
 - 설정에서 **윈도우 시작 시 자동 실행**을 켜면 부팅 후 트레이로만
   시작해 재부팅해도 알람이 끊기지 않습니다. (기본 꺼짐)
 - 이미 실행 중일 때 다시 실행하면 기존 달력이 앞으로 나옵니다.
@@ -215,6 +221,22 @@
     설치 스크립트가 든 zip으로 대체됩니다(압축 풀고
     `설치-복원.bat` 실행). 개발 모드(python main.py)에서는
     데이터 백업만 만들 수 있습니다.
+- **업데이트 확인·설치·자동 백업·롤백** (설정 → 업데이트, 옵션 → 업데이트 확인):
+  - **업데이트 확인**: GitHub Releases에서 최신 버전을 확인해 현재 버전·
+    새 버전 여부·릴리스 노트를 보여 줍니다. 오프라인·요청 한도 초과 같은
+    오류는 한국어로 안내합니다.
+  - **다운로드 및 업데이트**: 새 버전의 설치 프로그램(설치 버전) 또는
+    포터블 exe(포터블 버전)를 진행률과 함께 내려받아 설치합니다.
+    설치 직전 현재 버전은 자동으로 백업되고, 설치가 끝나면 앱이 새 버전으로
+    다시 열립니다. 설치 프로그램 업데이트는 기존 설치 폴더와 바로가기·
+    자동 실행 선택을 유지합니다.
+  - **이전 버전으로 롤백**: 업데이트 직전 버전(설치 폴더 전체 또는 exe)을
+    `%APPDATA%\CalendarMemo\updates\backups\`에 최근 3개까지 보관하고,
+    '이전 버전으로 롤백' 버튼으로 되돌릴 수 있습니다. 일정 데이터는 그대로
+    유지됩니다.
+  - **시작 시 업데이트 확인** (기본 꺼짐): 켜면 시작할 때 조용히 새 버전을
+    확인해 메뉴와 트레이로 알려 줍니다.
+  - 개발 모드(python main.py)에서는 자동 설치·롤백을 지원하지 않습니다.
 - 모든 스마트 기능과 표시 옵션은 **설정에서 개별 선택/해제** 가능합니다.
 
 ## PC·모바일 연동
@@ -303,7 +325,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist_portable --workpath bu
   (결과: `release\CalendarMemo_Setup.exe`).
 - `packaging\build_release.ps1` — 테스트 → onedir/onefile 빌드 → 내장 자가 진단
   (`CalendarMemo.exe --self-test`) → Inno Setup 컴파일 → 조용한 설치·제거 검증 →
-  GitHub Release(`v1.2.1`, `latest`) 업로드까지 한 번에 수행합니다.
+  GitHub Release(`v1.2.2`, `latest`) 업로드까지 한 번에 수행합니다.
   버전은 저장소 루트의 `VERSION` 파일을 따릅니다.
 - `packaging\verify_release.ps1` — 설치 디렉터리·바로가기·시작 시 자동 실행
   레지스트리·제거 등록·설치본 자가 진단·제거 후 정리를 실제로 검증합니다.
@@ -317,7 +339,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist_portable --workpath bu
 | `mini_calendar.py` | 항상 위 미니 달력 창 |
 | `event_dialog.py` | 일정 추가/수정 창 (반복·알람·첨부·공유·스마트 인식) |
 | `time_picker.py` | 시간 직접 입력(09:30/1430 등)과 시·분 버튼 그리드 팝업 |
-| `extra_dialogs.py` | 설정(일반/스마트/데이터 탭)·휴지통·검색 창 |
+| `extra_dialogs.py` | 설정(일반/스마트/분류·색상/데이터·연동/업데이트 탭)·휴지통·검색 창 |
 | `help_dialog.py` | 목차·검색 있는 초보자용 도움말 창 |
 | `alarm.py` | 항상 최상단 알람 팝업과 주기적 검사 |
 | `autostart.py` | 윈도우 시작 시 자동 실행 등록/해제 (UI 비의존) |
@@ -329,6 +351,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist_portable --workpath bu
 | `ime.py` | 윈도우 IME 한글 모드 기본 전환 |
 | `theme.py` | 라이트/다크 테마와 폰트 크기 비례 스케일 |
 | `backup.py` | 백업·복원(매니페스트·무결성 검사)과 통째로 백업 설치 exe(IExpress) |
+| `updater.py` | GitHub Releases 업데이트 확인·다운로드, 이전 버전 자동 백업·롤백 (UI 비의존) |
 | `textutil.py` | URL 감지·링크 변환·메모 첫 줄 제목 추출 |
 | `db.py` | SQLite 저장소와 알람·반복 판정 로직 (UI 비의존) |
 | `crashlog.py` | 오류 기록(crash.log)과 예외 격리 |
@@ -336,6 +359,7 @@ python -m PyInstaller --noconfirm --clean --distpath dist_portable --workpath bu
 | `test_smart.py` | 자연어·분류·충돌 테스트 |
 | `test_share_weather.py` | 공유·ICS·날씨 테스트 |
 | `test_backup.py` | 백업 왕복·손상 거부·통째로 백업 테스트 |
+| `test_updater.py` | 버전 비교·릴리스 파싱·다운로드 검증·백업·롤백·배치 스크립트 테스트 |
 | `test_ui_smoke.py` | 실제 PyQt6 UI 실행 스모크 테스트 (헤드리스) |
 | `packaging/` | PyInstaller spec·빌드/릴리스·설치 검증 스크립트 |
 | `installer/` | Inno Setup 설치 스크립트와 앱 아이콘 |
@@ -349,6 +373,7 @@ python test_share_weather.py
 python test_backup.py
 python test_ime.py
 python test_init_order.py
+python test_updater.py
 python test_ui_smoke.py
 ```
 
@@ -358,6 +383,8 @@ python test_ui_smoke.py
 자연어 일정 파싱, 메모 첫 줄 시간 인식, 충돌 감지,
 공유 HTML 생성(첨부 임베드·이스케이프·용량 경고), ICS 왕복 변환,
 백업 생성·복원 왕복과 손상 백업 거부, 통째로 백업 SED·설치 스크립트,
+업데이트 버전 비교·GitHub 릴리스 응답 파싱·다운로드 검증(SHA-256/PE/크기)·
+이전 버전 백업과 최근 3개 정리·롤백 복원·업데이트/롤백 배치 스크립트,
 날씨 파싱·캐시를 검증합니다. PyQt6 없이도 실행됩니다.
 `test_ui_smoke.py`는 진짜 PyQt6 위젯을 헤드리스(offscreen)로 띄워
 메인 창·설정·일정 추가/수정/삭제/복원·검색·휴지통·미니 달력·
@@ -366,5 +393,6 @@ python test_ui_smoke.py
 반복·알람 통합 영역과 설정 기본값·우클릭 바로 수정/메뉴 모드·도움말·
 폰트 스케일·높이 조절/접기·다크 모드·카드 다단 레이아웃·상단 한 줄 헤더·
 일정 클릭 팝업/우클릭 메뉴/드래그 이동·백업/복원 메뉴·첨부 영역 실제
-드래그 이벤트·가속 타이머와 예외 발생 시 앱 생존까지
+드래그 이벤트·미니 달력 Esc 숨기기·트레이 조용히 숨기기·업데이트 설정 탭·
+가속 타이머와 예외 발생 시 앱 생존까지
 실제로 실행해 검증합니다(PyQt6 필요, 실제 데이터는 건드리지 않음).

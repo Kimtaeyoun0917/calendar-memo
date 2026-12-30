@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import os
 import sys
 import threading
 from datetime import date, datetime, time
@@ -120,6 +121,7 @@ from smart import find_conflicts, parse_natural
 from textutil import format_clock, set_hour_format
 from theme import apply_theme, current as current_theme, event_colors, \
     scaled
+import updater
 from weather import geocode, get_weather, weather_label
 from window_placement import (
     available_screen_rects,
@@ -339,6 +341,7 @@ def apply_pending_settings(settings: QSettings,
 class MainWindow(QMainWindow):
     holiday_update_done = pyqtSignal(object)
     weather_update_done = pyqtSignal(object)
+    update_checked = pyqtSignal(object)
 
     def __init__(self, store: Store):
         super().__init__()
@@ -358,6 +361,11 @@ class MainWindow(QMainWindow):
         self._weather_update_in_progress = False
         self._weather_update_pending = False
         self._last_seen_date = date.today()
+        self.updates_dir = updater.default_updates_dir()
+        self._settings_dialog = None
+        self._quitting_for_update = False
+        self._available_update = None
+        self.update_checked.connect(self._on_update_checked)
 
         # 공휴일 캐시를 먼저 적용한 뒤 달력을 만든다.
         self.holiday_cache_file = holiday_cache_path(store.data_dir)
@@ -554,6 +562,8 @@ class MainWindow(QMainWindow):
         self._on_date_selected(self.calendar.selected)
         if self.settings.value("mini_visible", False, type=bool):
             self.mini.show()
+        if self.settings.value("auto_check_updates", False, type=bool):
+            QTimer.singleShot(2500, self._auto_check_updates)
 
     # -- 상단/제목/하단 바 -----------------------------------------------------
 
@@ -2010,7 +2020,7 @@ class MainWindow(QMainWindow):
         self.help_dialog = dialog
         dialog.exec()
 
-    def _open_settings(self) -> None:
+    def _open_settings(self, initial_tab=None) -> None:
         last_updated = (self.holiday_cache.updated_at
                         if self.holiday_cache else None)
         old_city = self.settings.value("weather_city", DEFAULT_CITY,
@@ -2027,8 +2037,21 @@ class MainWindow(QMainWindow):
             restore_callback=self._restore_backup,
             full_backup_callback=self._full_backup,
             store=self.store,
+            updates_dir=self.updates_dir,
+            app_version=updater.APP_VERSION,
+            install_mode=updater.detect_install_mode(),
+            update_exe_path=current_app_exe(),
+            update_ready_callback=self._finish_update_apply,
+            update_rollback_fn=self._finish_rollback,
+            initial_tab=initial_tab if initial_tab == "update" else None,
         )
-        if dialog.exec() != SettingsDialog.DialogCode.Accepted:
+        self._settings_dialog = dialog
+        self._quitting_for_update = False
+        result = dialog.exec()
+        self._settings_dialog = None
+        if self._quitting_for_update:
+            return
+        if result != SettingsDialog.DialogCode.Accepted:
             return
         ok, reason = (True, "")
         if sys.platform == "win32":
@@ -2606,6 +2629,13 @@ class MainWindow(QMainWindow):
         data_action = QAction("데이터 폴더 열기", self)
         data_action.triggered.connect(self._open_data_dir)
         menu.addAction(data_action)
+        self.update_action = QAction("업데이트 확인", self)
+        self.update_action.setToolTip(
+            "GitHub Releases에서 새 버전을 확인하고 설치합니다. "
+            "업데이트 전 현재 버전은 자동으로 백업됩니다.")
+        self.update_action.triggered.connect(
+            lambda: self._open_settings(initial_tab="update"))
+        menu.addAction(self.update_action)
         menu.addSeparator()
 
         self.tray_action = QAction("창을 닫으면 트레이로 최소화", self)
@@ -2763,23 +2793,93 @@ class MainWindow(QMainWindow):
                     QSystemTrayIcon.MessageIcon.Information, 10_000))
 
     def _hide_to_tray(self) -> bool:
-        """메인 창을 트레이로 숨긴다.
+        """메인 창을 조용히 트레이로 숨긴다.
 
         트레이 아이콘이 없는 환경(헤드리스·트레이 비활성화)에서는
         창을 숨기면 다시 열 방법이 없으므로 숨기지 않고 False를
         돌려준다. 숨긴 뒤에도 알람은 그대로 울린다.
+        숨길 때 알림(풍선/토스트)은 띄우지 않는다.
         """
         tray = getattr(self, "tray", None)
         if tray is None:
             return False
         self.hide()
-        run_guarded(
-            "트레이 실행 안내",
-            lambda: tray.showMessage(
-                "달력 메모",
-                "트레이에서 계속 실행 중입니다. 알람은 그대로 울립니다.",
-                QSystemTrayIcon.MessageIcon.Information, 3000))
         return True
+
+    # -- 업데이트 -------------------------------------------------------------
+
+    def _auto_check_updates(self) -> None:
+        """시작 시 업데이트 확인 설정이 켜져 있을 때 조용히 확인한다."""
+        def work():
+            try:
+                result = updater.fetch_latest_release()
+            except Exception as exc:  # noqa: BLE001 - 오프라인이면 조용히 넘어간다
+                result = exc
+            try:
+                self.update_checked.emit(result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True,
+                         name="CalendarMemoAutoUpdateCheck").start()
+
+    def _on_update_checked(self, result) -> None:
+        if isinstance(result, Exception) or result is None:
+            return
+        if not isinstance(result, updater.ReleaseInfo):
+            return
+        if not updater.is_newer(result.version, updater.APP_VERSION):
+            return
+        self._available_update = result
+        run_guarded(
+            "업데이트 메뉴 표시",
+            lambda: self.update_action.setText(
+                f"업데이트 확인 (새 버전 v{result.version})"))
+        if self.tray is not None:
+            run_guarded(
+                "업데이트 알림",
+                lambda: self.tray.showMessage(
+                    "달력 메모 업데이트",
+                    f"새 버전 v{result.version}이(가) 있습니다. "
+                    "옵션 → 업데이트 확인에서 설치할 수 있습니다.",
+                    QSystemTrayIcon.MessageIcon.Information, 5000))
+
+    def _finish_update_apply(self, plan: dict) -> None:
+        try:
+            updater.launch_update(
+                plan, self.updates_dir, pid=os.getpid())
+        except updater.UpdateError as exc:
+            self._notify_update_failed(str(exc))
+            return
+        self._quit_for_update()
+
+    def _finish_rollback(self, entry) -> None:
+        try:
+            updater.launch_rollback(
+                entry, self.updates_dir, pid=os.getpid())
+        except updater.UpdateError as exc:
+            self._notify_update_failed(str(exc))
+            return
+        self._quit_for_update()
+
+    def _notify_update_failed(self, message: str) -> None:
+        dialog = self._settings_dialog
+        widget = getattr(dialog, "update_widget", None)
+        if widget is not None:
+            run_guarded(
+                "업데이트 실패 표시",
+                lambda: widget.update_failed(message))
+        QMessageBox.warning(
+            self, "업데이트 실패",
+            f"업데이트를 시작하지 못했습니다.\n{message}")
+
+    def _quit_for_update(self) -> None:
+        """업데이트·롤백 스크립트가 파일을 바꿀 수 있게 앱을 닫는다."""
+        self._quitting_for_update = True
+        if self._settings_dialog is not None:
+            run_guarded(
+                "설정 창 닫기", self._settings_dialog.reject)
+        self._quit_app()
 
     def _esc_to_tray_enabled(self) -> bool:
         try:
@@ -2971,6 +3071,26 @@ def _run_self_test(argv: list[str]) -> int:
             raise RuntimeError("기본 분류 초기화 실패")
         cat_colors = store.category_colors()
         checks.append("categories")
+
+        from updater import (
+            MODE_PORTABLE, MODE_SETUP, ReleaseAsset, ReleaseInfo,
+        )
+        if (updater.compare_versions("v1.2.10", "1.2.9") != 1
+                or updater.compare_versions("1.2.2", "v1.2.2") != 0
+                or updater.is_newer("1.2.2", "1.2.3")):
+            raise RuntimeError("업데이트 버전 비교 실패")
+        sample = ReleaseInfo(
+            tag="v9.9.9", version="9.9.9", name="selftest",
+            assets=[
+                ReleaseAsset("CalendarMemo_Setup.exe", "https://x/s"),
+                ReleaseAsset("CalendarMemo.exe", "https://x/p"),
+            ])
+        if (updater.pick_asset(sample, MODE_SETUP).name
+                != "CalendarMemo_Setup.exe"
+                or updater.pick_asset(sample, MODE_PORTABLE).name
+                != "CalendarMemo.exe"):
+            raise RuntimeError("업데이트 파일 선택 실패")
+        checks.append("updater")
 
         from event_dialog import EventDialog
         dlg = EventDialog(store, date(2026, 1, 5))
