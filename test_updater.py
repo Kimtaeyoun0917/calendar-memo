@@ -461,8 +461,8 @@ def test_backup_and_restore(root: Path):
                  "찾지 못했습니다")
 
     print("[포터블 백업·롤백]")
-    port_dir = root / "Portable"
-    port_dir.mkdir()
+    port_dir = root / "PortableBackup"
+    port_dir.mkdir(parents=True, exist_ok=True)
     port_exe = port_dir / "CalendarMemo.exe"
     port_exe.write_bytes(b"MZportable1")
     pentry = updater.create_backup(
